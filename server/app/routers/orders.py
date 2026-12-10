@@ -30,7 +30,8 @@ from ..schemas import (
 from ..services import docgen
 from ..services.docgen.ai import AIGenerationError, ai_available, generate_by_ai, revise_by_ai
 from ..services.docgen.extract import MAX_FILE_MB, extract_text, is_our_doc
-from ..services.docgen.importer import text_to_doc
+from ..services.docgen.importer import is_nine_chapter_text, text_to_doc
+from ..services.docgen.parse import parse_source_text
 from ..services.oplog import log_op
 from ..services.settings_svc import get_setting
 from ..services.order_svc import (
@@ -1568,8 +1569,9 @@ async def parse_requirement_file(
     request: Request,
     file: UploadFile = File(...),
     user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """建单前解析客户原始需求文档：提取文字；本系统九章 JSON 标记为可直接导入。"""
+    """建单前解析客户原始需求文档：提取文字；本系统九章 JSON、九章格式的文档标记为可直接导入。"""
     rate_limit(request, "req_parse", f"{user.id}:{client_ip(request)}", limit=20, window_seconds=60)
     data = await file.read()
     filename = file.filename or ""
@@ -1581,17 +1583,24 @@ async def parse_requirement_file(
     if not text:
         raise HTTPException(status_code=400, detail="未能从文件中提取到文字（可能是扫描件/图片型 PDF，请改传 Word/TXT）")
     truncated = len(text) > 20000
-    message = (
-        "格式与本系统一致，可直接导入为需求书，无需 AI 转换" if matched
-        else "已提取文字，生成需求书时 AI 将按此内容转换为本系统格式"
-    ) + ("；原文过长已截断保存" if truncated else "")
+    nine_chapter = not matched and is_nine_chapter_text(text[:20000])
+    if matched:
+        message = "格式与本系统一致，可直接导入为需求书，无需 AI"
+    elif nine_chapter:
+        message = "文档已是九章格式，解析原文时直接按九章结构导入，无需 AI"
+    elif ai_available(db):
+        message = "已提取文字；解析原文时由 AI 辅助整理成九章结构，AI 生成时按此内容转换为本系统格式"
+    else:
+        message = "已提取文字；未配置 AI：文档不是九章格式时，解析原文将按原文展示"
+    message += "；原文过长已截断保存" if truncated else ""
     return {
         "filename": filename,
         "size": len(data),
         "chars": len(text),
         "truncated": truncated,
         "text": text[:20000],
-        "format_matched": matched,
+        "format_matched": matched or nine_chapter,
+        "ai_ready": ai_available(db),  # 建单页据此提示「解析原文」能否用 AI 辅助归类
         "max_mb": MAX_FILE_MB,
         "message": message,
     }
@@ -1640,9 +1649,11 @@ def generate_requirement(
     document = None
     note = None
 
-    # 直接应用模式：上传的需求书原文即需求书，不做任何修改（不调 AI、不套模板）。
-    # 本系统九章 JSON 格式的文档仍走结构化导入（内容同样不变）；
-    # 其余格式（Word / TXT / Markdown）一律按原文保存（mode=raw）。
+    # 「解析原文」模式：把上传的需求书原文整理成九章结构，文字不改写、不套模板。
+    # 本系统的九章 JSON、本身就是九章格式的 Word / TXT / Markdown 按规则解析；
+    # 格式有出入的由 AI 辅助归类（AI 只判断每一行归哪一章，文字仍取自原文）；
+    # 都解析不了时按原文保存（mode=raw），并在说明里写明原因。
+    parser: str | None = None
     if wants_ai and order.source_requirement and order.source_apply_mode == "direct":
         try:
             parsed = json.loads(order.source_requirement)
@@ -1650,12 +1661,12 @@ def generate_requirement(
             parsed = None
         if parsed is not None and is_our_doc(parsed):
             document = docgen.normalize_doc(parsed, order.title, order.tech_stack)
-            note = "已直接采用上传的需求书（系统格式，原样导入，未做修改）"
+            note = "上传的需求书是本系统格式，已按九章结构原样导入（未做修改）"
         else:
-            # 不解析成九章：解析会把没有对应章节的段落（如售后服务、验收标准）归进「功能需求」，
-            # 与「原文直接应用、系统不做任何修改」不符
-            document = docgen.build_raw_doc(order.title, order.source_requirement)
-            note = "已直接采用上传的需求书原文（未做任何修改）"
+            result = parse_source_text(
+                order.title, order.source_requirement, db=db, order_id=order.id, user_id=user.id,
+            )
+            document, note, parser = result.document, result.note, result.parser
         source = "manual"
 
     # 参考模式（默认）：客户上传的需求书若本就是本系统九章 JSON：直接导入，跳过 AI
@@ -1698,12 +1709,13 @@ def generate_requirement(
     log_op(
         db, "requirement_generate", request=request, user=user,
         entity_type="order", entity_id=order.id,
-        detail={"source": source, "mode": body.mode, **({"note": note} if note else {})},
+        detail={"source": source, "mode": body.mode,
+                **({"parser": parser} if parser else {}), **({"note": note} if note else {})},
     )
     from ..services.notify_svc import notify_requirement_updated
     notify_requirement_updated(db, order, user.id, "生成" if source != "manual" else "更新")
     db.commit()
-    return {"source": source, "note": note, "document": document}
+    return {"source": source, "note": note, "document": document, **({"parser": parser} if parser else {})}
 
 
 @router.put("/{order_id}/requirement")

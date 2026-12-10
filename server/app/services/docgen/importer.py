@@ -1,20 +1,30 @@
-"""原文需求书 → 九章结构化导入（规则式解析，不改写内容）。
+"""原文需求书 → 九章结构化导入（不改写内容）。
 
-用途：「直接采用上传需求书」时，把原文按标题拆进九章结构，用户即可像
-AI 生成稿一样逐条编辑、表格化查看与导出 Word；解析不出足够章节时
-由调用方回落到原文直用（mode=raw），行为与旧版一致。
+用途：「解析原文」把上传的需求书整理成九章结构，用户即可像 AI 生成稿一样逐条编辑、
+表格化查看与导出 Word。这里提供两条路径，都只搬位置、不改文字：
 
-- 章节识别：中文章节序号（一、/第一章/第1章/1.）+ 关键词模糊匹配；
+- 规则解析 text_to_doc：原文本身就是九章格式（本系统导出的 Word / TXT，或按九章写的文档）时，
+  按章标题拆进九章；
+- AI 辅助归类 build_from_labels：格式有出入的原文，由 AI 给每一行打「归哪一章」的标签
+  （见 services.docgen.parse），这里按标签把原文逐行搬进九章。
+
+两条路径都解析不了时，调用方回落到原文直用（mode=raw）。
+
+- 章节识别：先找出所有「像章标题」的行（带章级序号 + 九章关键词），再按编号风格取
+  「序号递增的最长链」，只认链上的行是章标题。正文里恰好带章节关键词的编号条目
+  （如「1. 具备普通组员的全部功能」「2. 查看交付要求」）因此不会被误判成章标题；
 - 表格识别：extract.py 输出的 Markdown 表格语法（| 分隔 + |---| 行）；
-- 内容原样搬运：不做任何改写、总结或补齐，未识别章节留空待用户补充。
+- 内容原样搬运：不做改写、总结、补齐或截断，原文没有的章节留空待用户补充；
+- text_coverage：算出原文有多少字保留在了解析结果里，保留率不够就不采用这次解析。
 """
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 
-from .template import CHAPTER_HEADINGS
+from .template import build_empty_doc
 
-# 关键词 → 章节键（按文档常见写法排序，先命中先得）
+# 关键词 → 章节键；命中多个时取最长的那一个（「数据范围」归 data_scope，不被 scope 的「范围」抢走）
 CHAPTER_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     ("goal", ("项目目标", "项目背景", "背景与目标", "概述", "简介", "项目介绍", "建设意义")),
     ("scope", ("建设范围", "范围", "建设内容", "内容", "总体设计", "总体方案")),
@@ -27,21 +37,74 @@ CHAPTER_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     ("database", ("数据库设计", "数据库", "表设计", "表结构", "数据表", "数据结构")),
 ]
 
-# 章节序号前缀：一、/第一章/第1章/1./1、/（一）等；子级：1.1 / 1.1、
-_HEAD_NUM = re.compile(
-    r"^(?:第\s*[一二三四五六七八九十百\d]+\s*[章节部分]|[一二三四五六七八九十]{1,3}|\d{1,2}|[（(]\s*[一二三四五六七八九十\d]{1,3}\s*[)）])"
-    r"\s*[、.．:：]?\s*"
+# 「解析原文」时规则解析的门槛：原文至少含九章中的这么多个章节，且没有九章之外的章
+DIRECT_IMPORT_MIN_CHAPTERS = 6
+
+# AI 辅助归类的标签：原文的每一行 / 表格块归到九章的哪个位置（提示词与 build_from_labels 共用）
+PARSE_LABELS: frozenset[str] = frozenset({
+    "skip",        # 没有信息量的行：文档大标题、页码、目录
+    "heading",     # 章标题行本身
+    "goal", "scope", "scenarios", "rules", "data_scope",
+    "roles.name", "roles.point",
+    "functions.group", "functions.module", "functions.point",
+    "tech.intro", "tech.structure",
+    "database.intro", "database.table",
+    "table.stack", "table.db", "table.roles", "table.items",
+})
+
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+# 章级序号的四种写法（= 四种「编号风格」）：一、/第一章/（一）/1.。
+# 正文里的编号条目（「1. 登录系统」）与阿拉伯数字章序号写法相同，靠后面的链式筛选区分。
+_SEP = r"\s*[、.．:：]?\s*"
+_HEAD_FORMS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("di", re.compile(r"^第\s*([一二三四五六七八九十\d]{1,3})\s*[章节部分]" + _SEP)),
+    ("paren", re.compile(r"^[（(]\s*([一二三四五六七八九十\d]{1,3})\s*[)）]" + _SEP)),
+    ("cn", re.compile(r"^([一二三四五六七八九十]{1,3})" + _SEP)),
+    ("ar", re.compile(r"^(\d{1,2})" + _SEP)),
 )
-_SUB_NUM = re.compile(r"^\d{1,2}\.\d{1,2}\s*[、.．:：]?\s*")
-_MD_SEP = re.compile(r"^\|(\s*:?-{2,}:?\s*\|)+$")
-_BULLET = re.compile(r"^(?:[•·\-–*]|\d{1,2}[、.．)）]|[（(]\d{1,2}[)）])\s*")
-# 三级编号：5.1.1（模块内子节）、二级编号：5.1（功能分组）
+# 同上，但序号后必须紧跟分隔符或空白：用于识别「归不进九章的章标题」，
+# 避免「一体化平台」「2024 年」这类以数字开头的正文被当成章标题
+_SEP_STRICT = r"(?:\s*[、.．:：]|\s+)\s*"
+_HEAD_FORMS_STRICT: dict[str, re.Pattern[str]] = {
+    "di": re.compile(r"^第\s*([一二三四五六七八九十\d]{1,3})\s*[章节部分]" + _SEP_STRICT),
+    "paren": re.compile(r"^[（(]\s*([一二三四五六七八九十\d]{1,3})\s*[)）]" + _SEP_STRICT),
+    "cn": re.compile(r"^([一二三四五六七八九十]{1,3})" + _SEP_STRICT),
+    "ar": re.compile(r"^(\d{1,2})" + _SEP_STRICT),
+}
+# 章标题里不应出现的句内标点：带这些符号的是正文条目
+_SENTENCE_PUNCT = re.compile(r"[，；。！？、,;]")
+_TAIL_PAREN = re.compile(r"[（(][^（）()]*[)）]\s*$")
+
+# 子级编号：5.1（分组 / 节标题）、5.1.1（模块标题）
 _SUB_NUM_3 = re.compile(r"^\d{1,2}\.\d{1,2}\.\d{1,2}\s*[、.．:：]?\s*")
 _SUB_NUM = re.compile(r"^\d{1,2}\.\d{1,2}\s*[、.．:：]?\s*")
+_MD_SEP = re.compile(r"^\|(\s*:?-{2,}:?\s*\|)+$")
+# 条目前缀：• / - / 1. / 2、 / 3) / （4）；「1.5 倍」这类小数开头的不算
+_BULLET = re.compile(r"^(?:[•·\-–*]|\d{1,2}(?:[、)）]|[.．](?!\d))|[（(]\d{1,2}[)）])\s*")
 _SQL_TYPE = re.compile(
     r"\b(VARCHAR|BIGINT|INT|INTEGER|DATETIME|DATE|TIME|TEXT|DECIMAL|CHAR|TINYINT|SMALLINT|"
     r"FLOAT|DOUBLE|BOOLEAN|BOOL|LONGTEXT|TIMESTAMP|ENUM)\b", re.I
 )
+# 「名称：说明」：功能章节里没有子标题时，每个条目自成一个模块
+_NAME_DEF = re.compile(r"^(.{1,12})\s*[：:]\s*(.+)$")
+# 「权限：…」「职责：…」这类属性说明行不是在定义新角色
+_ROLE_ATTR = ("权限", "职责", "说明", "功能", "描述", "备注", "要求", "范围", "数据", "操作", "义务", "任务")
+# 标题前的括号序号：（一）/ (2)
+_PAREN_NUM = re.compile(r"^[（(]\s*[一二三四五六七八九十\d]{1,3}\s*[)）]\s*")
+# 项目结构行：目录/文件路径 + 冒号 + 说明；路径可由多个路径用 、 , / 连接
+_PATH = r"[A-Za-z0-9_.\-][A-Za-z0-9_./\\\-]*"
+_DIR_LINE = re.compile(rf"^(?P<first>{_PATH})(?:\s*[、,，/]\s*{_PATH})*[：:]\s*(?P<desc>.+)$")
+
+_ITEM_CHAPTERS = ("scope", "scenarios", "rules", "data_scope")
+# 技术架构里的小节标签（「8.1 技术栈」「8.2 项目结构」）：导出 Word 时由渲染端固定提供标题，不进正文
+_TECH_SECTION = re.compile(r"^\d{1,2}\.\d{1,2}\s*(?:技术栈|技术选型|技术架构|技术说明|项目结构|目录结构|目录说明)\s*$")
+# 文档里确实没有信息量的行：页码、页眉页脚、目录标题、分隔线
+_NOISE_LINE = re.compile(
+    r"^(?:第\s*\d+\s*页.*|.*共\s*\d+\s*页|目\s*录|[\d\s]*[-=*~_·.．…]{3,}|\d{1,4})$"
+)
+_TOC_LINE = re.compile(r"[.．·…]{4,}\s*\d{0,4}$")  # 目录条目：点线引导 + 页码
+_TABLE_PREFIX = re.compile(r"^(?:表名|表)\s*[:：]\s*")
 
 
 def _looks_like_db_table(rows: list[list[str]]) -> bool:
@@ -56,54 +119,166 @@ def _looks_like_stack_table(rows: list[list[str]]) -> bool:
     return any(k in head for k in ("层级", "技术", "框架", "选型", "版本"))
 
 
-def _match_chapter(line: str) -> str | None:
-    """行文本是否是可识别的章节标题；返回章节键或 None。
+def _looks_like_dir(token: str) -> bool:
+    """像目录或文件路径（含斜杠或扩展名点），而不是「Vue3」「JDK17」这类普通词。"""
+    return any(ch in token for ch in "/\\.")
 
-    多章节关键词命中时取「最长命中词」对应的章节——
-    如「数据范围」应归 data_scope 而不是被 scope 的短词「范围」抢走。
-    带子级编号（如 9.1 用户表）的行是节标题不是章标题，跳过。
+
+def _cn_number(text: str) -> int | None:
+    """中文数字（一 ~ 九十九）或阿拉伯数字转整数；识别不了返回 None。"""
+    value = text.strip()
+    if value.isdigit():
+        return int(value)
+    if "十" in value:
+        left, _, right = value.partition("十")
+        if (left and left not in _CN_DIGITS) or (right and right not in _CN_DIGITS):
+            return None
+        return (_CN_DIGITS[left] if left else 1) * 10 + (_CN_DIGITS[right] if right else 0)
+    return _CN_DIGITS.get(value)
+
+
+def _chapter_key(rest: str) -> tuple[str | None, int]:
+    """章标题文字（已去掉序号）对应的章节键；返回 (章节键, 关键词之外的字数)。
+
+    关键词之外最多允许 6 个字（容得下「核心业务场景」「数据实体设计」「非功能性需求」），
+    防止把「具备普通组员的全部功能」这类带关键词的句子当成章标题。
+    """
+    core = _TAIL_PAREN.sub("", rest).strip(" ：:")
+    best_key, best_len = None, 0
+    for key, words in CHAPTER_KEYWORDS:
+        for word in words:
+            if len(word) > best_len and word in core:
+                best_key, best_len = key, len(word)
+    outside = len(core) - best_len
+    if best_key is None or outside > 6:
+        return None, outside
+    return best_key, outside
+
+
+def _chapter_candidate(line: str) -> tuple[str, int, str | None, int] | None:
+    """判断一行是否具有「章标题」的形态。
+
+    返回 (编号风格, 序号, 章节键, 关键词之外的字数)；章节键为 None 表示像章标题但归不进
+    九章（如「十、售后服务」）。不是章标题形态返回 None。
     """
     text = line.strip()
     if not text or len(text) > 30:
         return None
-    if any(text.endswith(c) for c in "。！？；，,."):
-        return None
-    if _SUB_NUM.match(text):
-        return None  # 子级编号（9.1、3.2 等）不是章标题
-    m = _HEAD_NUM.match(text)
-    if not m:
-        return None
-    rest = text[m.end():].strip()
-    if not rest or len(rest) > 24:
-        return None
-    best_key, best_len = None, 0
-    for key, words in CHAPTER_KEYWORDS:
-        for w in words:
-            if w in rest and len(w) > best_len:
-                best_key, best_len = key, len(w)
-    return best_key
+    if _SUB_NUM_3.match(text) or _SUB_NUM.match(text):
+        return None  # 子级编号（5.1 / 5.1.1）不是章标题
+    for style, pattern in _HEAD_FORMS:
+        match = pattern.match(text)
+        if not match:
+            continue
+        rest = text[match.end():].strip()
+        number = _cn_number(match.group(1))
+        if number is None or not rest or len(rest) > 24:
+            return None
+        if _SENTENCE_PUNCT.search(rest) or rest.endswith(("。", "！", "？", "；", "，", ",", ".")):
+            return None
+        key, outside = _chapter_key(rest)
+        if key is None and not _HEAD_FORMS_STRICT[style].match(text):
+            return None  # 归不进九章，又没有明确的序号分隔符：按正文对待
+        return style, number, key, outside
+    return None
+
+
+def _longest_chain(cands: list[tuple]) -> list[tuple]:
+    """按出现顺序取「序号严格递增」的最长链；等长时取标题合计更短（更像章标题）的那条。
+
+    正文里的编号条目在每个小节里从 1 重新计数，接不上章序号，因此进不了链。
+    """
+    if not cands:
+        return []
+    total = len(cands)
+    count = [1] * total                    # 以第 i 个候选结尾的链上有几个章标题
+    neg_outside = [-c[4] for c in cands]   # 链上关键词之外的总字数取负：越大越好
+    prev = [-1] * total
+    for i in range(total):
+        for j in range(i):
+            if cands[j][2] >= cands[i][2]:
+                continue
+            score = (count[j] + 1, neg_outside[j] - cands[i][4])
+            if score > (count[i], neg_outside[i]):
+                count[i], neg_outside[i], prev[i] = score[0], score[1], j
+    end = max(range(total), key=lambda i: (count[i], neg_outside[i]))
+    chain = []
+    while end != -1:
+        chain.append(cands[end])
+        end = prev[end]
+    return chain[::-1]
+
+
+@dataclass
+class ChapterScan:
+    """章标题预扫描结果。"""
+    style: str | None = None
+    headings: list[tuple[int, str]] = field(default_factory=list)  # (行号, 章节键)，按出现顺序
+    unmapped: list[int] = field(default_factory=list)              # 同一编号风格下归不进九章的章标题行号
+
+    @property
+    def keys(self) -> set[str]:
+        return {key for _, key in self.headings}
+
+    @property
+    def is_nine_chapter(self) -> bool:
+        """原文是否已是九章格式的需求书：章节数达到门槛，且没有九章之外的章。"""
+        return len(self.keys) >= DIRECT_IMPORT_MIN_CHAPTERS and not self.unmapped
+
+
+def scan_chapters(lines: list[str]) -> ChapterScan:
+    """预扫描全文，确定哪些行是章标题。
+
+    同一份文档里章序号只用一种写法：每种编号风格各求一条「序号递增的最长链」，
+    取最长的那条作为章标题（九章文档是 9，被误当候选的正文条目只有零星几个）。
+    """
+    cands: list[tuple] = []  # (行号, 编号风格, 序号, 章节键, 关键词之外的字数)
+    for idx, line in enumerate(lines):
+        cand = _chapter_candidate(line)
+        if cand:
+            cands.append((idx, *cand))
+    scan = ChapterScan()
+    chain: list[tuple] = []
+    for style in {c[1] for c in cands}:
+        best = _longest_chain([c for c in cands if c[1] == style and c[3] is not None])
+        if len(best) > len(chain):
+            scan.style, chain = style, best
+    if scan.style is None:
+        return scan
+    scan.headings = [(c[0], c[3]) for c in chain]
+    # 同一风格下、序号接在章序列之后的非九章标题：原文带有九章之外的章，不能按九章原样导入
+    sequence = [(c[0], c[2]) for c in chain]
+    for cand in cands:
+        if cand[1] != scan.style or cand[3] is not None:
+            continue
+        before = [number for idx, number in sequence if idx < cand[0]]
+        if before and cand[2] > before[-1]:
+            scan.unmapped.append(cand[0])
+    return scan
+
+
+def is_nine_chapter_text(text: str) -> bool:
+    """原文是否已是九章格式的需求书（「解析原文」时据此决定能否直接按规则解析）。"""
+    return scan_chapters(str(text or "").splitlines()).is_nine_chapter
 
 
 def _is_sub_heading(line: str) -> str | None:
     """子级标题；返回去序号标题或 None。
 
-    三级编号（5.1.1）→ 模块名；二级编号（5.1）→ 分组名；
+    三级编号（5.1.1）→ 模块名；二级编号（5.1）→ 分组名 / 表名；
     带编号的行放宽到 60 字符（数据库表名含英文时较长）。
     """
     text = line.strip()
     if not text:
         return None
-    # 三级编号（5.1.1 xxx）优先匹配
-    if _SUB_NUM_3.match(text):
-        if len(text) > 60:
-            return None
-        return _SUB_NUM_3.sub("", text).strip(" ：:") or None
-    # 二级编号（5.1 xxx / 9.1 xxx）
-    if _SUB_NUM.match(text):
-        if len(text) > 60 or _match_chapter(text):
-            return None
-        return _SUB_NUM.sub("", text).strip(" ：:") or None
-    if len(text) > 30 or _match_chapter(text):
+    pattern = _SUB_NUM_3 if _SUB_NUM_3.match(text) else _SUB_NUM if _SUB_NUM.match(text) else None
+    if pattern is None:
+        pass
+    elif len(text) > 60:
+        return None
+    else:
+        return pattern.sub("", text).strip(" ：:") or None
+    if len(text) > 30:
         return None
     # 短行以冒号结尾 → 子标题
     if len(text) <= 16 and text.endswith(("：", ":")) and not _BULLET.match(text):
@@ -116,9 +291,48 @@ def _is_group_heading(line: str) -> str | None:
     text = line.strip()
     if not text or _SUB_NUM_3.match(text):
         return None
-    if _SUB_NUM.match(text) and not _match_chapter(text) and len(text) <= 60:
+    if _SUB_NUM.match(text) and len(text) <= 60:
         return _SUB_NUM.sub("", text).strip(" ：:") or None
     return None
+
+
+def _heading_text(line: str) -> str:
+    """标题行的文字：去掉编号、列点与结尾冒号（「5.1.1 账户管理」「（一）用户端：」→「账户管理」「用户端」）。"""
+    text = _PAREN_NUM.sub("", line.strip())
+    for pattern in (_SUB_NUM_3, _SUB_NUM, _BULLET):
+        text = pattern.sub("", text)
+    return text.strip(" ：:") or line.strip()
+
+
+def _name_def(line: str) -> tuple[str, str] | None:
+    """「名称：说明」行（名称不超过 12 个字）：拆成 (名称, 说明)。"""
+    m = _NAME_DEF.match(line)
+    if not m or not m.group(2).strip():
+        return None
+    return m.group(1).strip(), m.group(2).strip()
+
+
+def _role_def(line: str) -> tuple[str, str] | None:
+    """「角色名：职责」定义行；「权限：…」「职责：…」这类属性说明不算。"""
+    name_desc = _name_def(line)
+    if name_desc and not name_desc[0].endswith(_ROLE_ATTR):
+        return name_desc
+    return None
+
+
+def _table_name(line: str) -> str:
+    """表标题行里的表名：去掉编号、「表名：」前缀与「…结构如下」尾巴。
+
+    如「9.1 用户表」「表名：user」「用户表结构如下：」→「用户表」「user」「用户表」。
+    """
+    name = _TABLE_PREFIX.sub("", _heading_text(line))
+    return re.sub(r"(?:结构)?(?:如下|所示)$", "", name).strip()[:60]
+
+
+def _is_noise(line: str) -> bool:
+    """确实没有信息量的行：页码 / 页眉页脚 / 目录条目 / 分隔线 / 一两个字符的装饰行。"""
+    text = line.strip()
+    return len(text) <= 2 or bool(_NOISE_LINE.match(text)) or bool(_TOC_LINE.search(text))
 
 
 def _split_md_row(line: str) -> list[str]:
@@ -144,7 +358,7 @@ def _split_md_row(line: str) -> list[str]:
 
 
 def _parse_md_table(lines: list[str]) -> list[list[str]] | None:
-    """Markdown 表格块 → 行列表；不合法（缺分隔行）返回 None。"""
+    """Markdown 表格块 → 数据行列表（首行表头不计）；不合法（缺分隔行）返回 None。"""
     if len(lines) < 2 or not all(l.strip().startswith("|") for l in lines):
         return None
     if not _MD_SEP.match(lines[1].strip()):
@@ -153,45 +367,112 @@ def _parse_md_table(lines: list[str]) -> list[list[str]] | None:
     return [r for r in rows if any(c for c in r)] or None
 
 
+# ---------------------------------------------------------------------------
+# 九章文档的组装件：规则解析与 AI 辅助归类共用
+# ---------------------------------------------------------------------------
+
+def skeleton_doc(title: str, mode: str = "imported") -> dict:
+    """空的九章文档 + 导入标记：章节与字段齐全，但不含任何内容（不拿模板内容填充）。"""
+    return {**build_empty_doc(title), "mode": mode}  # 结构化导入：与 ai/manual 同渲染路径，可编辑
+
+
+def _new_module(ch: dict, name: str) -> dict:
+    if not ch["functions"]["groups"]:
+        ch["functions"]["groups"].append({"name": "功能需求", "modules": []})
+    module = {"name": name[:30], "points": []}
+    ch["functions"]["groups"][-1]["modules"].append(module)
+    return module
+
+
+def _default_module(ch: dict) -> dict:
+    """功能点直接写在分组下（没有模块标题）时，归入一个以分组名命名的模块。"""
+    name = ch["functions"]["groups"][-1]["name"] if ch["functions"]["groups"] else "功能需求"
+    return _new_module(ch, "功能点" if name == "功能需求" else name)
+
+
+def _place_table(ch: dict, cur: str | None, rows: list[list[str]], table_name: str | None = None,
+                 *, module: dict | None = None, guess: bool = True) -> str | None:
+    """表格块归位；返回用掉的数据库表名（没建成数据库表则为 None）。
+
+    guess=True 时还会按内容猜表格类型（所在章节不明确、或 AI 没给标签的表格）；
+    guess=False 时只按 cur 指定的类型归位。
+    """
+    if cur == "tech" and not ch["tech"]["stack_table"]:
+        ch["tech"]["stack_table"] = rows
+    elif cur == "database" or (guess and _looks_like_db_table(rows)):
+        if not table_name:
+            # 没有前置子标题时，只有表头本身像表名才拿来当表名（「字段名」这类通用表头不行）
+            first = rows[0][0] if rows[0] else ""
+            table_name = first if "表" in first else f"数据表{len(ch['database']['tables']) + 1}"
+        ch["database"]["tables"].append({"name": table_name[:60], "columns": rows})
+        return table_name
+    elif cur == "roles":
+        for r in rows:
+            if r and r[0]:
+                ch["roles"]["roles"].append({"name": r[0][:20], "points": [c for c in r[1:] if c]})
+    elif guess and _looks_like_stack_table(rows):
+        ch["tech"]["stack_table"] = rows
+    elif cur == "functions" and module is not None:
+        # 功能清单表：每行拼成一条功能点，留在当前模块
+        module["points"].extend("；".join(c for c in r if c) for r in rows)
+    else:
+        # 其他表格：每行拼成一条，留在当前章节（条目类章节）或数据范围
+        target = cur if cur in _ITEM_CHAPTERS else "data_scope"
+        ch[target]["items"].extend("；".join(c for c in r if c) for r in rows)
+    return None
+
+
+def _add_intro(ch: dict, key: str, text_line: str) -> None:
+    intro = ch[key]["intro"]
+    ch[key]["intro"] = f"{intro}\n{text_line}" if intro else text_line
+
+
+def _append_text(ch: dict, label: str, raw: str) -> None:
+    """条目型章节追加一行原文：项目目标保留整行，其余去掉行首的编号 / 列点。"""
+    if label == "goal":
+        ch["goal"]["paragraphs"].append(raw)
+    else:
+        ch[label]["items"].append(_BULLET.sub("", raw))
+
+
+def _tech_line(ch: dict, item: str) -> None:
+    """技术架构里的文字行：目录/文件路径行（如 config/：描述）进项目结构，其余进总述；不截断。"""
+    m = _DIR_LINE.match(item)
+    if m and _looks_like_dir(m.group("first")):
+        ch["tech"]["structure"].append({
+            "dir": item[: m.start("desc")].rstrip(" ：:"),
+            "desc": m.group("desc").strip(),
+        })
+    else:
+        _add_intro(ch, "tech", item)
+
+
+# ---------------------------------------------------------------------------
+# 规则解析：章标题 / 子标题 / 表格 都由规则识别
+# ---------------------------------------------------------------------------
+
 def text_to_doc(title: str, text: str) -> dict | None:
-    """把需求书原文解析为九章结构文档；识别度不足（<2 章）返回 None。"""
+    """把需求书原文按规则解析为九章结构文档；识别度不足（<2 章）返回 None。"""
     lines = str(text or "").splitlines()
-    doc = {
-        "title": f"{title}需求书",
-        "mode": "imported",  # 结构化导入：与 ai/manual 同渲染路径，可编辑
-        "chapters": {
-            "goal": {"heading": CHAPTER_HEADINGS["goal"], "paragraphs": []},
-            "scope": {"heading": CHAPTER_HEADINGS["scope"], "items": []},
-            "roles": {"heading": CHAPTER_HEADINGS["roles"], "roles": []},
-            "scenarios": {"heading": CHAPTER_HEADINGS["scenarios"], "items": []},
-            "functions": {"heading": CHAPTER_HEADINGS["functions"], "groups": []},
-            "rules": {"heading": CHAPTER_HEADINGS["rules"], "items": []},
-            "data_scope": {"heading": CHAPTER_HEADINGS["data_scope"], "items": []},
-            "tech": {"heading": CHAPTER_HEADINGS["tech"], "intro": "", "stack_table": [], "structure": []},
-            "database": {"heading": CHAPTER_HEADINGS["database"], "intro": "", "tables": []},
-        },
-    }
+    scan = scan_chapters(lines)
+    chapter_at = dict(scan.headings)
+    doc = skeleton_doc(title)
     ch = doc["chapters"]
     cur: str | None = None          # 当前章节键
     cur_module: dict | None = None  # functions 当前模块
     cur_role: dict | None = None    # roles 当前角色
     db_table_name: str | None = None  # database 最近一个子标题（表名）
-    seen: set[str] = set()
     first_content = True
     i, n = 0, len(lines)
-
-    def _new_module(name: str) -> dict:
-        if not ch["functions"]["groups"]:
-            ch["functions"]["groups"].append({"name": "功能需求", "modules": []})
-        m = {"name": name[:30], "points": []}
-        ch["functions"]["groups"][-1]["modules"].append(m)
-        return m
-
-    role_def = re.compile(r"^(.{1,12})\s*[：:]\s*(.+)$")
 
     while i < n:
         line = lines[i].rstrip()
         stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        is_first = first_content  # 文档自身的标题只可能是全文第一个有效行
+        first_content = False
 
         # Markdown 表格块
         if stripped.startswith("|"):
@@ -202,39 +483,24 @@ def text_to_doc(title: str, text: str) -> dict | None:
                 j += 1
             rows = _parse_md_table(block)
             if rows:
-                first = rows[0][0] if rows[0] else ""
-                if _looks_like_db_table(rows):
-                    # 优先用前置子标题（如"9.1 用户表（sys_user）"）作表名
-                    if db_table_name:
-                        name = db_table_name
-                        db_table_name = None  # 用完即清，下一张表重新取
-                    else:
-                        name = first if first and ("表" in first or len(first) <= 20) else f"数据表{len(ch['database']['tables']) + 1}"
-                    ch["database"]["tables"].append({"name": name[:60], "columns": rows})
-                elif cur == "tech" and not ch["tech"]["stack_table"] and (_looks_like_stack_table(rows) or cur == "tech"):
-                    ch["tech"]["stack_table"] = rows
-                elif cur == "roles":
-                    for r in rows[:8]:
-                        if r and r[0]:
-                            ch["roles"]["roles"].append({"name": r[0][:20], "points": [c for c in r[1:] if c][:4]})
-                elif _looks_like_stack_table(rows):
-                    ch["tech"]["stack_table"] = rows
-                else:
-                    ch["data_scope"]["items"].extend("；".join(c for c in r if c) for r in rows)
-            i = j
-            continue
+                if _place_table(ch, cur, rows, db_table_name,
+                                module=(cur_module or _default_module(ch)) if cur == "functions" else None):
+                    db_table_name = None  # 表名用掉，下一张表重新取
+                i = j
+                continue
+            # 不是合法表格（缺分隔行）：落到下面按普通文本处理，不整块丢弃
 
-        # 章节标题
-        key = _match_chapter(stripped)
+        # 章标题
+        key = chapter_at.get(i)
         if key:
             cur = key
-            seen.add(key)
             cur_module = None
             cur_role = None
             i += 1
             continue
 
-        if not stripped:
+        # 文档自身标题（首个有效行且含「需求书」）不进正文
+        if is_first and "需求书" in stripped and len(stripped) <= 40:
             i += 1
             continue
 
@@ -243,75 +509,334 @@ def text_to_doc(title: str, text: str) -> dict | None:
         if sub:
             if cur == "functions":
                 # 二级编号（5.1）→ 新分组；三级编号（5.1.1）→ 新模块
-                grp = _is_group_heading(stripped)
-                if grp:
-                    ch["functions"]["groups"].append({"name": grp[:30], "modules": []})
+                group = _is_group_heading(stripped)
+                if group:
+                    ch["functions"]["groups"].append({"name": group[:30], "modules": []})
                     cur_module = None
                 else:
-                    cur_module = _new_module(sub)
+                    cur_module = _new_module(ch, sub)
             elif cur == "roles":
                 cur_role = {"name": sub[:20], "points": []}
                 ch["roles"]["roles"].append(cur_role)
-                cur_module = None
             elif cur == "database":
                 # 记录子标题作为下一个数据库表的名称（如"9.1 用户表（sys_user）"）
-                db_table_name = sub
-                if not ch["database"]["intro"]:
-                    ch["database"]["intro"] = sub
-            # tech 章节的子标题（8.1 技术选型 / 8.2 项目结构）是节标签，不进 intro
+                db_table_name = _table_name(stripped)
+            elif cur in _ITEM_CHAPTERS:
+                ch[cur]["items"].append(sub)  # 子标题保留为条目，不丢内容
+            elif cur == "goal":
+                ch["goal"]["paragraphs"].append(stripped)
             i += 1
             continue
 
-        # 角色章节：短行（≤6字）且非编号/非列点 → 新角色名（如"巡检员"、"系统管理员"）
-        if cur == "roles" and len(stripped) <= 8 and not _BULLET.match(stripped) and not stripped.startswith("|"):
+        # 角色章节：短行（≤8字）且非编号/非列点 → 新角色名（如"巡检员"、"系统管理员"）
+        if cur == "roles" and len(stripped) <= 8 and not _BULLET.match(stripped):
             cur_role = {"name": stripped[:20], "points": []}
             ch["roles"]["roles"].append(cur_role)
             i += 1
             continue
 
-        # 文档自身标题（首行且含“需求书”）不进正文
-        if first_content and "需求书" in stripped and len(stripped) <= 40:
-            first_content = False
-            i += 1
-            continue
-        first_content = False
-
         item = _BULLET.sub("", stripped)
 
         if cur in (None, "goal"):
             ch["goal"]["paragraphs"].append(stripped)
-        elif cur == "scope" or cur == "rules" or cur == "scenarios" or cur == "data_scope":
+        elif cur in _ITEM_CHAPTERS:
             ch[cur]["items"].append(item)
         elif cur == "roles":
-            m = role_def.match(stripped)
-            if m and (cur_role is None or m.group(1).strip() != cur_role["name"]):
-                cur_role = {"name": m.group(1).strip()[:20], "points": [m.group(2).strip()]}
+            role_def = _role_def(stripped)
+            if role_def and (cur_role is None or role_def[0] != cur_role["name"]):
+                cur_role = {"name": role_def[0][:20], "points": [role_def[1]]}  # 「角色名：职责」各成一个角色
                 ch["roles"]["roles"].append(cur_role)
-            elif m and cur_role is not None:
-                cur_role["points"].append(m.group(2).strip())
+            elif role_def:
+                cur_role["points"].append(role_def[1])  # 同一角色的又一条定义
             elif cur_role is not None:
                 cur_role["points"].append(item)
             else:
                 cur_role = {"name": item[:20], "points": []}
                 ch["roles"]["roles"].append(cur_role)
         elif cur == "functions":
-            mod = cur_module if cur_module is not None else _new_module("功能点")
-            mod["points"].append(item)
-        elif cur == "tech":
-            # 疑似目录路径行（如 backend/：描述 或 frontend/src/ 描述）归入项目结构
-            _m = re.match(r"^([\w./\\-]+)[：:]\s*(.+)$", stripped)
-            if _m:
-                ch["tech"]["structure"].append({"dir": _m.group(1)[:50], "desc": _m.group(2)[:100]})
-            elif re.match(r"^[\w./\\-]+\s+\S", stripped) and "/" in stripped.split()[0]:
-                parts = stripped.split(None, 1)
-                ch["tech"]["structure"].append({"dir": parts[0][:50], "desc": (parts[1] if len(parts) > 1 else "")[:100]})
+            name_desc = _name_def(item)
+            if cur_module is None and name_desc:
+                cur_module = _new_module(ch, name_desc[0])  # 「名称：说明」各成一模块
+                cur_module["points"].append(name_desc[1])
             else:
-                ch["tech"]["intro"] = (ch["tech"]["intro"] + ("。" if ch["tech"]["intro"] and not ch["tech"]["intro"].endswith("。") else "") + stripped)
+                cur_module = cur_module or _default_module(ch)
+                cur_module["points"].append(item)
+        elif cur == "tech":
+            _tech_line(ch, item)
         elif cur == "database":
-            ch["database"]["intro"] = (ch["database"]["intro"] + ("。" if ch["database"]["intro"] and not ch["database"]["intro"].endswith("。") else "") + stripped)
+            _add_intro(ch, "database", item)
         i += 1
 
+    ch["functions"]["groups"] = [g for g in ch["functions"]["groups"] if g["modules"]]
     # 识别度：至少两个明确章节，或一个章节 + 至少一张表
-    if len(seen) >= 2 or (len(seen) == 1 and (ch["tech"]["stack_table"] or ch["database"]["tables"])):
+    if len(scan.keys) >= 2 or (len(scan.headings) == 1 and (ch["tech"]["stack_table"] or ch["database"]["tables"])):
         return doc
     return None
+
+
+# ---------------------------------------------------------------------------
+# AI 辅助归类：AI 只回答「第几行归哪里」，文字一律由这里从原文搬运
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SourceBlock:
+    """原文里的一个「块」：一个非空行，或一段连续的 Markdown 表格行。"""
+    no: int        # 编号（提示词里用的行号）
+    start: int     # lines[start:end]
+    end: int
+    text: str      # 提示词里展示的内容
+    is_table: bool
+
+
+def iter_blocks(lines: list[str]) -> list[SourceBlock]:
+    """把原文切成带编号的块：空行跳过，连续的表格行合成一块（只展示前几行）。"""
+    blocks: list[SourceBlock] = []
+    i, n = 0, len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith("|"):
+            j = i + 1
+            while j < n and lines[j].strip().startswith("|"):
+                j += 1
+            shown = [lines[k].strip() for k in range(i, min(j, i + 4))]
+            if j - i > len(shown):
+                shown.append(f"……（表格共 {j - i} 行）")
+            blocks.append(SourceBlock(len(blocks) + 1, i, j, "【表格】" + " / ".join(shown), True))
+            i = j
+            continue
+        blocks.append(SourceBlock(len(blocks) + 1, i, i + 1, stripped, False))
+        i += 1
+    return blocks
+
+
+def _looks_like_heading(line: str) -> bool:
+    """章标题的形态：带章级序号的短行（第X章 / 一、/（一）/ 1.），或「8.1 技术栈」这类带子级编号的短标签行。"""
+    text = line.strip()
+    if _chapter_candidate(text) is not None:
+        return True
+    return bool(_SUB_NUM.match(text)) and len(text) <= 20 and not _SENTENCE_PUNCT.search(text)
+
+
+def ai_skipped_lines(lines: list[str], labels: dict[int, str]) -> set[int]:
+    """AI 辅助归类时不进正文的行：规则认出的章标题、AI 标为 heading 且形态确实是章标题的行、
+    技术架构的小节标签。章节名与小节标题由九章结构本身表达。"""
+    dropped = {idx for idx, _ in scan_chapters(lines).headings}
+    for block in iter_blocks(lines):
+        if block.is_table or block.start in dropped:
+            continue
+        line = lines[block.start].strip()
+        if (labels.get(block.no) == "heading" and _looks_like_heading(line)) or _TECH_SECTION.match(line):
+            dropped.add(block.start)
+    return dropped
+
+
+def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
+    """按归类标签把原文逐行搬进九章：文字全部取自原文，标签只决定放在哪里。
+
+    标签是建议而不是闸门，任何一行有内容的原文都不会丢：
+    - 漏标的行、不认识的标签：跟着上一条内容走（cur_item）；
+    - 标了 skip 的行：只有确实是页码、目录、分隔线这类没有信息量的行才丢弃；
+    - 标了 heading 的行：只有确实是章标题形态（带序号的短行）才丢弃；
+    - 规则识别出的章标题、技术架构的小节标签：由九章结构本身表达，不进正文。
+    """
+    lines = str(text or "").splitlines()
+    doc = skeleton_doc(title, mode="ai_imported")
+    ch = doc["chapters"]
+    skipped = ai_skipped_lines(lines, labels)
+    cur_role: dict | None = None
+    cur_module: dict | None = None
+    cur_item = "goal"                # 最近一条内容型标签：漏标的行沿用
+    db_table_name: str | None = None
+    first_content = True
+
+    for block in iter_blocks(lines):
+        label = labels.get(block.no)
+        if label not in PARSE_LABELS:
+            label = None
+
+        if block.is_table:
+            rows = _parse_md_table([lines[k].rstrip() for k in range(block.start, block.end)])
+            if rows is None:  # 缺分隔行，不是表格：各行按文字保留
+                for k in range(block.start, block.end):
+                    _append_text(ch, cur_item, lines[k].strip())
+                continue
+            kind = label.removeprefix("table.") if label and label.startswith("table.") else None
+            if kind == "db":
+                target = "database"
+            elif kind == "stack":
+                target = "tech"
+            elif kind == "roles":
+                target = "roles"
+            elif kind in (None, "items"):
+                if kind is None and (db_table_name or cur_item == "database.intro" or _looks_like_db_table(rows)):
+                    target = "database"  # 没给标签：在数据库章节里，或内容像表结构
+                elif kind is None and cur_item == "tech.intro":
+                    target = "tech"
+                elif kind is None and cur_item == "roles.point":
+                    target = "roles"
+                elif cur_item == "functions.point":
+                    target = "functions"
+                else:
+                    target = cur_item if cur_item in _ITEM_CHAPTERS else "goal"
+            else:
+                target = "data_scope"
+            if target == "functions":
+                _place_table(ch, "functions", rows, module=cur_module or _default_module(ch), guess=False)
+            elif target == "database":
+                if _place_table(ch, "database", rows, db_table_name, guess=False):
+                    db_table_name = None
+            else:
+                _place_table(ch, target, rows, guess=False)
+            continue
+
+        raw = lines[block.start].strip()
+        is_first = first_content
+        first_content = False
+        if is_first and "需求书" in raw and len(raw) <= 40:
+            continue  # 文档自身的标题不进正文
+        if block.start in skipped:
+            if _TECH_SECTION.match(raw):
+                cur_item = "tech.intro"  # 小节标题不进正文，但它表明后面是技术架构的内容
+            continue
+        if label == "skip" and _is_noise(raw):
+            continue
+        if label in ("heading", "skip"):
+            label = None  # 标了章标题 / skip，但这一行有实际内容：按漏标处理，跟着上一条走
+        if label is None:
+            label = cur_item
+
+        item = _BULLET.sub("", raw)
+        if label in _ITEM_CHAPTERS or label == "goal":
+            cur_item = label
+            _append_text(ch, label, raw)
+        elif label == "roles.name":
+            role_def = _role_def(item)
+            cur_role = {"name": (role_def[0] if role_def else _heading_text(raw))[:20],
+                        "points": [role_def[1]] if role_def else []}
+            ch["roles"]["roles"].append(cur_role)
+            cur_item = "roles.point"
+        elif label == "roles.point":
+            cur_item = label
+            role_def = _role_def(item)
+            if role_def and (cur_role is None or role_def[0] != cur_role["name"]):
+                cur_role = {"name": role_def[0][:20], "points": [role_def[1]]}  # 「角色名：职责」是在定义新角色
+                ch["roles"]["roles"].append(cur_role)
+            else:
+                if cur_role is None:
+                    cur_role = {"name": "角色", "points": []}
+                    ch["roles"]["roles"].append(cur_role)
+                cur_role["points"].append(item)
+        elif label == "functions.group":
+            ch["functions"]["groups"].append({"name": _heading_text(raw)[:30], "modules": []})
+            cur_module = None
+            cur_item = "functions.point"
+        elif label == "functions.module":
+            name_desc = _name_def(item)
+            cur_module = _new_module(ch, name_desc[0] if name_desc else _heading_text(raw))
+            if name_desc:
+                cur_module["points"].append(name_desc[1])
+            cur_item = "functions.point"
+        elif label == "functions.point":
+            cur_item = label
+            name_desc = _name_def(item)
+            if cur_module is None and name_desc:
+                cur_module = _new_module(ch, name_desc[0])  # 还没有模块就遇到「名称：说明」：它自成一个模块
+                cur_module["points"].append(name_desc[1])
+            else:
+                cur_module = cur_module or _default_module(ch)
+                cur_module["points"].append(item)
+        elif label in ("tech.intro", "tech.structure"):
+            cur_item = "tech.intro"  # 技术章节里漏标的行：像目录的进项目结构，其余进总述
+            _tech_line(ch, _BULLET.sub("", raw))
+        elif label == "database.intro":
+            cur_item = label
+            _add_intro(ch, "database", _BULLET.sub("", raw))
+        elif label == "database.table":
+            cur_item = "database.intro"  # 表标题之后漏标的文字行多半是该表的说明
+            db_table_name = _table_name(raw)
+    ch["functions"]["groups"] = [g for g in ch["functions"]["groups"] if g["modules"]]
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# 内容保留率：原文有多少字出现在了解析结果里
+# ---------------------------------------------------------------------------
+
+def _doc_strings(obj) -> list[str]:
+    if isinstance(obj, dict):
+        return [s for v in obj.values() for s in _doc_strings(v)]
+    if isinstance(obj, list):
+        return [s for v in obj for s in _doc_strings(v)]
+    return [obj] if isinstance(obj, str) else []
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def _line_kept(item: str, flat: str) -> int:
+    """这一行原文有多少字出现在解析结果里。
+
+    整行命中算全部；否则按子句累计，容忍一行被拆进「名称 / 说明」两个键（如目录结构行、
+    「角色名：职责」）——没找到的子句才算丢，子句之间的标点不计。
+    """
+    if item in flat:
+        return len(item)
+    lost = sum(len(clause) for clause in re.split(r"[，；。！？、,;:.：．（）()「」“”]+", item)
+               if len(clause) >= 2 and clause not in flat)
+    return len(item) - lost
+
+
+def text_coverage(text: str, doc: dict | None, *, skip_lines: frozenset[int] | set[int] = frozenset()) -> tuple[float, list[str]]:
+    """原文内容在解析结果里的保留比例（按字数计），以及没保住的行。
+
+    不计入的内容：文档自身标题、章标题、技术架构的两个小节标签、表格的表头与分隔行、
+    页码目录之类的噪音行——它们由九章结构本身表达，或者本来就没有信息量。
+    skip_lines：额外不计入的行号（AI 归类时省略的章标题与小节标签，见 ai_skipped_lines）。
+    """
+    lines = str(text or "").splitlines()
+    heading_lines = {idx for idx, _ in scan_chapters(lines).headings} | set(skip_lines)
+    flat = _squash("".join(_doc_strings(doc))) if doc else ""
+    total = covered = 0
+    missing: list[str] = []
+    first_content = True
+    i, n = 0, len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith("|"):
+            j = i + 1
+            while j < n and lines[j].strip().startswith("|"):
+                j += 1
+            if _parse_md_table([lines[k].rstrip() for k in range(i, j)]):
+                for k in range(i + 2, j):  # 首行表头、次行分隔符不计
+                    for cell in _split_md_row(lines[k]):
+                        cell = _squash(cell)
+                        if not cell or re.fullmatch(r"-+", cell):
+                            continue
+                        total += len(cell)
+                        if cell in flat:
+                            covered += len(cell)
+                        else:
+                            missing.append(f"表格单元格：{cell}")
+                i = j
+                continue
+        is_first = first_content
+        first_content = False
+        if i not in heading_lines and not _TECH_SECTION.match(stripped) and not _is_noise(stripped) \
+                and not (is_first and "需求书" in stripped and len(stripped) <= 40):
+            # 与解析端一致：去掉行首的列点 / 编号（子标题的编号在解析后由标题文字表达）
+            item = _squash(_SUB_NUM.sub("", _SUB_NUM_3.sub("", _BULLET.sub("", stripped))))
+            if item:
+                hit = _line_kept(item, flat)
+                total += len(item)
+                covered += hit
+                if hit < len(item):
+                    missing.append(stripped)
+        i += 1
+    return (covered / total if total else 0.0), missing

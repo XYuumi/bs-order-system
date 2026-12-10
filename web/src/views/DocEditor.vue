@@ -43,14 +43,14 @@
         </div>
       </div>
 
-      <!-- 原文直用：仅提供纯文本修正，不做结构化改写 -->
+      <!-- 原文直用（解析不成九章时的兜底）：仅提供纯文本修正，不做结构化改写 -->
       <div v-if="isRaw" class="editor-body editor-body-raw">
         <div class="page-card raw-card">
           <div class="raw-head">
             <h3>需求书原文</h3>
-            <el-tag size="small" type="success">原文直用 · 未做修改</el-tag>
+            <el-tag size="small" type="success">按原文展示 · 未做修改</el-tag>
           </div>
-          <p class="hint">该需求书由上传文档直接采用。这里只做纯文本层面的修正（如错字），保存与导出均保持原文，不会被系统重组。</p>
+          <p class="hint">该需求书未能解析成九章，按上传文档的原文展示。这里只做纯文本层面的修正（如错字），保存与导出均保持原文，不会被系统重组。</p>
           <el-input v-model="doc.title" maxlength="100" style="margin-bottom: 12px" placeholder="文档标题" />
           <el-input
             v-model="doc.raw_text"

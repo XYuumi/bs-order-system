@@ -276,14 +276,14 @@
                   <div v-if="(auth.isStaffView || auth.isAgent) && hasSourceMaterial" class="empty-sub src-hint">
                     <Icon icon="ri:file-paper-2-line" />
                     <template v-if="directApply">
-                      已附带{{ sourceMaterialText }}，点击下方按钮将<b>原样采用</b>（系统不做任何修改）
+                      已附带{{ sourceMaterialText }}，点击下方按钮<b>解析原文</b>：整理成九章需求书，文字取自原文、不改写
                     </template>
                     <template v-else>已附带{{ sourceMaterialText }}，生成时将以此为准（而非仅凭题目）</template>
                   </div>
                   <div class="empty-btns">
                     <el-button type="primary" :loading="generatingMode === 'auto'" :disabled="generating" @click="generate('auto')">
-                      <Icon :icon="directApply ? 'ri:file-check-line' : 'ri:flashlight-line'" />
-                      {{ directApply ? '直接采用上传文档' : (aiReady ? 'AI 智能生成（DeepSeek）' : 'AI 未配置，将使用模板生成') }}
+                      <Icon :icon="directApply ? 'ri:file-search-line' : 'ri:flashlight-line'" />
+                      {{ directApply ? '解析上传文档' : (aiReady ? 'AI 智能生成（DeepSeek）' : 'AI 未配置，将使用模板生成') }}
                     </el-button>
                     <el-button :loading="generatingMode === 'template'" :disabled="generating" @click="generate('template')">纯模板生成</el-button>
                   </div>
@@ -296,12 +296,12 @@
               <div v-else class="doc-panel">
                 <div class="doc-meta">
                   <el-tag size="small" :type="order.requirement_source === 'ai' ? 'success' : order.requirement_source === 'manual' ? 'warning' : 'primary'">
-                    {{ { ai: 'AI 生成', template: '模板生成', manual: previewDoc?.mode === 'raw' ? '原文直用' : '人工编辑' }[order.requirement_source] || order.requirement_source }}
+                    {{ { ai: 'AI 生成', template: '模板生成', manual: previewDoc?.mode === 'raw' ? '未能解析 · 原文展示' : previewDoc?.mode === 'imported' ? '按原文解析' : previewDoc?.mode === 'ai_imported' ? 'AI 辅助解析' : '人工编辑' }[order.requirement_source] || order.requirement_source }}
                   </el-tag>
                   <span class="text-2">更新于 {{ fmt(order.requirement_updated_at) }}</span>
                   <span
                     v-if="auth.isStaffView && hasSourceMaterial"
-                    class="src-badge" :title="directApply ? '重新生成将原样采用上传文档，不做修改' : `重新生成将基于${sourceMaterialText}`"
+                    class="src-badge" :title="directApply ? '重新解析将以上传的原文为准整理成九章需求书（文字取自原文、不改写；格式有出入时由 AI 辅助归类）' : `重新生成将基于${sourceMaterialText}`"
                   ><Icon icon="ri:file-paper-2-line" /> 原始需求</span>
                   <div class="doc-btns">
                     <el-button size="small" type="primary" @click="downloadDoc">
@@ -313,7 +313,7 @@
                     <el-button v-if="auth.isStaffView || auth.isAgent" size="small" @click="router.push(`/orders/${order.id}/doc`)">
                       <Icon icon="ri:edit-line" /> 编辑内容
                     </el-button>
-                    <el-button v-if="auth.isStaffView || auth.isAgent" size="small" :loading="generatingMode === 'auto'" :disabled="generating" @click="generate('auto')">{{ directApply ? '重新采用原文' : '重新生成' }}</el-button>
+                    <el-button v-if="auth.isStaffView || auth.isAgent" size="small" :loading="generatingMode === 'auto'" :disabled="generating" @click="generate('auto')">{{ directApply ? '重新解析原文' : '重新生成' }}</el-button>
                     <el-button size="small" @click="openVersions"><Icon icon="ri:history-line" /> 历史版本</el-button>
                     <el-button size="small" type="warning" plain @click="uploadReplaceRequirement()">
                       <Icon icon="ri:upload-2-line" /> 上传替换
@@ -568,7 +568,7 @@
           <el-input
             v-model="editForm.source_requirement" type="textarea" :rows="5"
             :maxlength="20000" show-word-limit
-            placeholder="客户需求书的提取文本；若为本系统九章 JSON，生成时将直接导入而不经过 AI"
+            placeholder="客户需求书的提取文本；选择「解析原文」时将整理成九章需求书（本系统九章 JSON 直接导入）"
           />
           <div class="bs-req-tools">
             <button class="bs-req-link" type="button" @click="pickSourceFile"> 上传文档替换 </button>
@@ -578,10 +578,10 @@
         <el-form-item v-if="(auth.isStaffView || auth.isAgent) && editForm.source_requirement" label="需求书应用方式">
           <el-radio-group v-model="editForm.source_apply_mode">
             <el-radio value="reference">作为参考，由 AI 生成</el-radio>
-            <el-radio value="direct">直接采用原文（不做修改）</el-radio>
+            <el-radio value="direct">解析原文（整理成九章需求书）</el-radio>
           </el-radio-group>
           <div class="text-3" style="font-size: 11.5px; margin-top: 2px">
-            切换后点击需求书页签的「重新生成 / 重新采用原文」生效
+            切换后点击需求书页签的「重新生成 / 重新解析原文」生效
           </div>
         </el-form-item>
         <el-form-item label="备注">
@@ -1004,7 +1004,7 @@ const sourceMaterialText = computed(() => {
   if (order.value?.requirement_notes) parts.push('需求要点')
   return parts.join('与')
 })
-// 直接采用：上传的需求书原文即需求书（生成时不调 AI、不改写）
+// 解析原文：把上传的需求书原文整理成九章（文字取自原文、不改写）
 const directApply = computed(() =>
   order.value?.source_apply_mode === 'direct' && !!order.value?.source_requirement,
 )
@@ -1086,7 +1086,13 @@ async function generate(mode) {
   try {
     const data = await http.post(`/orders/${orderId.value}/requirement/generate`, { mode }, { timeout: 300000 })
     if (data.source === 'ai') ElMessage.success('AI 生成完成，可在线编辑或直接下载')
-    else ElMessage.success(data.note || '模板生成完成')
+    else if (data.parser === 'raw') {
+      // 没能解析成九章：说明原因（未配置 AI / AI 失败），停留久一些让用户看清
+      ElMessage.warning({ message: data.note, duration: 9000, showClose: true })
+    } else if (data.parser) {
+      // 解析原文成功：说明是规则解析还是 AI 辅助归类（后者需要用户核对章节归属）
+      ElMessage.success({ message: data.note, duration: data.parser === 'ai' ? 9000 : 5000, showClose: true })
+    } else ElMessage.success(data.note || '模板生成完成')
     await reload()
     tab.value = 'doc'
   } finally {

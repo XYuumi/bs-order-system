@@ -10,13 +10,19 @@ import re
 CHAPTER_ORDER = ["goal", "scope", "roles", "scenarios", "functions", "rules", "data_scope", "tech", "database"]
 
 
+def doc_title(title: str) -> str:
+    """需求书标题：题目后接「需求书」；题目本身已以此结尾（如订单名就叫「……需求书」）时不重复。"""
+    name = str(title or "").strip()
+    return name if name.endswith("需求书") else f"{name}需求书"
+
+
 def build_raw_doc(title: str, raw_text: str) -> dict:
     """原文直用文档：mode=raw，全文原样保存，不做任何结构化改写。
 
-    生成入口在「直接采用上传需求书」时使用；预览/编辑/导出/对比都按原文渲染。
+    生成入口：「解析原文」无法把上传的需求书整理成九章时的兜底；预览/编辑/导出/对比都按原文渲染。
     """
     return {
-        "title": f"{title}需求书",
+        "title": doc_title(title),
         "mode": "raw",
         "raw_text": str(raw_text or ""),
     }
@@ -54,6 +60,24 @@ CHAPTER_HEADINGS = {
     "tech": "八、技术架构",
     "database": "九、数据库设计（MySQL 8.0）",
 }
+
+
+def build_empty_doc(title: str) -> dict:
+    """空的九章文档：章节与字段齐全但不含任何内容（按原文解析导入时的底稿）。"""
+    return {
+        "title": doc_title(title),
+        "chapters": {
+            "goal": {"heading": CHAPTER_HEADINGS["goal"], "paragraphs": []},
+            "scope": {"heading": CHAPTER_HEADINGS["scope"], "items": []},
+            "roles": {"heading": CHAPTER_HEADINGS["roles"], "roles": []},
+            "scenarios": {"heading": CHAPTER_HEADINGS["scenarios"], "items": []},
+            "functions": {"heading": CHAPTER_HEADINGS["functions"], "groups": []},
+            "rules": {"heading": CHAPTER_HEADINGS["rules"], "items": []},
+            "data_scope": {"heading": CHAPTER_HEADINGS["data_scope"], "items": []},
+            "tech": {"heading": CHAPTER_HEADINGS["tech"], "intro": "", "stack_table": [], "structure": []},
+            "database": {"heading": CHAPTER_HEADINGS["database"], "intro": "", "tables": []},
+        },
+    }
 
 
 def short_name(title: str) -> str:
@@ -413,7 +437,7 @@ def build_template_doc(title: str, tech_stack: str | None = None) -> dict:
     ]
 
     return {
-        "title": f"{title}需求书",
+        "title": doc_title(title),
         "chapters": {
             "goal": {"heading": CHAPTER_HEADINGS["goal"], "paragraphs": goal},
             "scope": {"heading": CHAPTER_HEADINGS["scope"], "items": scope},
@@ -458,22 +482,35 @@ def _as_table(v) -> list[list[str]]:
     return rows
 
 
+def _intro(src: dict, fallback: str) -> str:
+    """章节总述：文档带 intro 键就按文档来（显式留空也保持留空），没有这个键才用模板句。"""
+    value = src.get("intro")
+    return value.strip() if isinstance(value, str) else fallback
+
+
 def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -> dict:
     """将任意来源的文档数据归一化为合法结构；缺失章节用模板补齐。
 
-    例外：mode=raw（原文直用）的文档不做任何补齐/改写，原样返回——
-    补模板章节就等于修改了用户「直接采用」的原文。
+    例外一：mode=raw（原文直用）的文档不做任何补齐/改写，原样返回——
+    补模板章节就等于修改了用户「解析原文」失败后按原文保留的内容。
+    例外二：简介（技术架构 / 数据库设计的总述）显式留空时保持留空。按原文解析的
+    文档里可能没有总述，补一句模板话术（如「前后端分离架构」）反而与原文不符。
+    例外三：按原文解析导入的文档（mode=imported / ai_imported）原文里没有的章节保持
+    留空，不拿模板内容补——补进去的模板章节并非原文内容，且会在编辑保存时悄悄出现。
+    mode 随文档保留，所以这一条在多次保存之间始终成立。
     """
     if isinstance(raw, dict) and raw.get("mode") == "raw":
         text = str(raw.get("raw_text") or "").strip()
         if text:
-            return {"title": str(raw.get("title") or f"{title}需求书"), "mode": "raw", "raw_text": text}
-    fallback = build_template_doc(title, tech_stack)
+            return {"title": str(raw.get("title") or doc_title(title)), "mode": "raw", "raw_text": text}
     if not isinstance(raw, dict):
-        return fallback
+        return build_template_doc(title, tech_stack)
+
+    verbatim = raw.get("mode") in ("imported", "ai_imported")
+    fallback = build_empty_doc(title) if verbatim else build_template_doc(title, tech_stack)
 
     raw_chapters = raw.get("chapters") if isinstance(raw.get("chapters"), dict) else {}
-    doc_title = str(raw.get("title") or f"{title}需求书").strip()
+    document_title = str(raw.get("title") or doc_title(title)).strip()
     chapters: dict = {}
 
     def merged(key: str) -> dict:
@@ -505,7 +542,7 @@ def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -
             if isinstance(r, dict) and str(r.get("name") or "").strip():
                 roles.append({
                     "name": str(r["name"]).strip(),
-                    "points": _as_str_list(r.get("points")) or ["使用系统提供的相关功能。"],
+                    "points": _as_str_list(r.get("points")) or ([] if verbatim else ["使用系统提供的相关功能。"]),
                 })
     chapters["roles"] = {
         "heading": CHAPTER_HEADINGS["roles"],
@@ -569,7 +606,7 @@ def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -
     fb_tech = fallback["chapters"]["tech"]
     chapters["tech"] = {
         "heading": CHAPTER_HEADINGS["tech"],
-        "intro": str(src.get("intro") or "").strip() or fb_tech["intro"],
+        "intro": _intro(src, fb_tech["intro"]),
         "stack_table": stack or fb_tech["stack_table"],
         "structure": structure or fb_tech["structure"],
     }
@@ -586,8 +623,8 @@ def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -
     fb_db = fallback["chapters"]["database"]
     chapters["database"] = {
         "heading": CHAPTER_HEADINGS["database"],
-        "intro": str(src.get("intro") or "").strip() or fb_db["intro"],
+        "intro": _intro(src, fb_db["intro"]),
         "tables": tables or fb_db["tables"],
     }
 
-    return {"title": doc_title, "chapters": chapters}
+    return {"title": document_title, "chapters": chapters, **({"mode": raw["mode"]} if verbatim else {})}

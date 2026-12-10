@@ -4,7 +4,7 @@
     <template v-if="document?.mode === 'raw'">
       <div class="raw-banner">
         <Icon icon="ri:file-check-line" />
-        <span>原文直用 · 未做修改</span>
+        <span>按原文展示 · 未做修改</span>
       </div>
       <template v-for="(block, i) in rawBlocks" :key="i">
         <!-- 原文里的 Markdown 表格按表格渲染，其余行按「疑似标题 / 段落」处理 -->

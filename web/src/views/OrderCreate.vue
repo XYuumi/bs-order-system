@@ -187,7 +187,7 @@
               <div class="src-info">
                 <div class="src-name" :title="sourceDoc.filename">{{ sourceDoc.filename }}</div>
                 <div class="src-meta text-3">
-                  {{ sourceDoc.chars }} 字 · {{ sourceDoc.format_matched ? '格式匹配，可直接导入' : '将由 AI 转换为本系统格式' }}{{ sourceDoc.truncated ? ' · 原文过长已截断' : '' }}
+                  {{ sourceDoc.chars }} 字 · {{ sourceDocMeta }}{{ sourceDoc.truncated ? ' · 原文过长已截断' : '' }}
                 </div>
               </div>
               <el-button text type="danger" size="small" @click="clearSourceDoc">
@@ -205,7 +205,10 @@
             </el-checkbox>
             <div class="text-3 sam-hint">
               <template v-if="sourceRefGen">AI 会以上传的文档为基准，整理生成本系统九章需求书（内容可能被重新组织）</template>
-              <template v-else><b>直接采用：</b>上传的文档将原样作为需求书，系统不做任何修改（预览、导出、留档均为原文）</template>
+              <template v-else>
+                <b>解析原文：</b>把上传的文档整理成九章需求书，文字取自原文、不改写（可逐条编辑、导出 Word）。
+                文档已是九章格式时直接按结构解析；格式有出入时由 AI 辅助归类；都解析不了时按原文展示
+              </template>
             </div>
           </div>
 
@@ -553,10 +556,18 @@ const duplicates = ref([])
 // 原始需求资料：上传文档的解析结果 + 口头需求要点
 const parsing = ref(false)
 const dragging = ref(false)
-const sourceDoc = ref(null) // { filename, chars, text, format_matched, truncated }
-// 上传文档的应用方式：勾选=参考生成（默认，AI 重新组织）；不勾=原文直接采用，不做修改
+const sourceDoc = ref(null) // { filename, chars, text, format_matched, ai_ready, truncated }
+// 上传文档的应用方式：勾选=参考生成（默认，AI 重新组织）；不勾=解析原文（整理成九章，文字不改写）
 const sourceRefGen = ref(true)
 const fileInputRef = ref(null)
+
+// 文件卡片上的一句话：这份文档接下来会怎么被使用
+const sourceDocMeta = computed(() => {
+  if (!sourceDoc.value) return ''
+  if (sourceRefGen.value) return sourceDoc.value.format_matched ? '格式匹配，可直接导入' : '将由 AI 转换为本系统格式'
+  if (sourceDoc.value.format_matched) return '已是九章格式，直接解析'
+  return sourceDoc.value.ai_ready ? '解析时由 AI 辅助归类' : '未配置 AI，将按原文展示'
+})
 
 let dupTimer = null
 let dupSeq = 0

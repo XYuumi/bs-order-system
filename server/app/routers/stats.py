@@ -653,7 +653,8 @@ def writer_perf(
 # ============================== AI Token 用量统计 ==============================
 
 SCENE_CN = {
-    "chat": "AI 助手对话", "docgen": "需求书生成", "summary": "订单摘要",
+    "chat": "AI 助手对话", "docgen": "需求书生成", "docgen_retry": "需求书生成（重试）",
+    "docparse": "需求书解析（归类）", "docrevise": "需求书修订", "summary": "订单摘要",
     "report": "经营周报", "diff": "差异总结", "title": "题目分析",
 }
 

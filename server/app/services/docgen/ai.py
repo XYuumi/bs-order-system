@@ -454,3 +454,97 @@ def revise_by_ai(db: Session, document: dict, instruction: str, title: str, tech
                 and base["chapters"].get(key) != fallback["chapters"][key]):
             result["chapters"][key] = base["chapters"][key]
     return result
+
+
+# ---------------------------------------------------------------------------
+# 需求书原文归类（「解析原文」的 AI 辅助）
+# AI 只回答「第几行归九章的哪一处」，不抄写、不改写任何文字；
+# 文字由 importer.build_from_labels 从原文原样搬运，所以不存在 AI 改写、漏抄、截断的问题。
+# ---------------------------------------------------------------------------
+
+PARSE_SYSTEM_PROMPT = (
+    "你是一名细心的文档整理助手。用户给你一份需求书原文（每行前面有行号）和一套归类标签，"
+    "你要判断每一行（或表格块）属于九章需求书的哪个位置，只输出标签。"
+    "禁止改写、翻译、总结或省略任何内容。你必须只输出一个 JSON 对象，不要输出任何解释性文字或 Markdown 代码块。"
+)
+
+PARSE_LABEL_PROMPT = """需求书题目：{title}
+
+把下面需求书原文的每一行归到九章需求书的对应位置。可用的标签（只能从里面选，原样输出）：
+
+- heading：章标题行本身（如「一、项目目标」「第三章 系统设计」「4 系统测试」）：只起分隔作用的大标题
+- skip：文档大标题（如「XX系统需求书」）、页眉页脚页码、目录条目、空白占位、纯装饰行
+- goal：第一章 项目目标 / 研究背景 / 项目简介（成段的背景与目标文字）
+- scope：建设范围 / 建设内容 / 总体设计——说明系统包含哪几个端、各自提供什么（如「学生端：…」「管理端：…」「后端：…」这样按端罗列的范围条目），以及不包含什么
+- roles.name：第三章 角色定义里的角色名所在行（如「管理员」「普通用户」，通常是短行、编号行；「角色名：职责说明」这种写法也算）
+- roles.point：某个角色的职责 / 权限说明条目
+- scenarios：第四章 业务场景 / 业务流程 / 用例描述
+- functions.group：第五章 功能需求里的分组标题（如「5.1 前台功能」「（一）用户端功能」）
+- functions.module：功能需求里的模块标题（如「5.1.1 用户管理」「用户管理模块」）
+- functions.point：功能需求里的具体功能点条目
+- rules：第六章 业务规则 / 非功能性需求 / 性能、安全、界面要求；原文里九章之外的章节（如「售后服务」「验收标准」「进度安排」「参考文献」）的标题和内容也归这里
+- data_scope：第七章 数据范围 / 数据实体 / 数据项说明
+- tech.intro：第八章 技术架构 / 技术选型的说明文字
+- tech.structure：第八章里的项目目录 / 文件结构行（如「config/：配置文件」「src/main/java：后端源码」）
+- database.intro：第九章 数据库设计的总体说明
+- database.table：数据库章节里的表名标题行（如「9.1 用户表（sys_user）」「表名：book」）
+- table.stack：表格——技术选型 / 技术栈表（层级、技术、版本之类）
+- table.db：表格——数据库表结构（字段名、类型、长度、说明之类）
+- table.roles：表格——角色及其权限的列表
+- table.items：其他表格（建设范围、功能清单、业务规则、数据项等）
+
+判断规则：
+1. 每一行、每个表格块都要给出标签，一个都不能漏；每行只给一个标签。
+2. 先看它处在哪一章：章标题之后、下一章标题之前的内容，原则上都归这一章对应的标签。不要被条目里出现的词带偏（「功能」一词出现在规则章节里，仍然是 rules）。
+3. 章标题行本身标 heading；章标题下面的内容才归 goal / scope / roles.point 等标签。
+4. 没有章标题时，按内容判断：背景、意义、目标的成段文字归 goal；按端罗列「提供什么功能」的条目归 scope；功能点、角色名、表名这类有内容的行不能归 skip 或 heading。
+5. 拿不准的行，归它所在章节的主标签（goal / scope / scenarios / rules / data_scope / tech.intro / database.intro / functions.point / roles.point），不要用 skip 或 heading。
+6. skip 只用于文档大标题、页眉页脚页码、目录条目这类确实没有任何信息量的行；heading 只用于章标题行（以及「8.1 技术栈」这类小节标签行）。
+
+原文如下（格式为「行号| 内容」；【表格】代表一段表格，只显示了前几行）：
+
+{lines}
+
+输出格式：{{"labels": {{"行号": "标签", ...}}}}"""
+
+PARSE_CHUNK_BLOCKS = 120    # 每次请求最多归类的块数（一个块 = 一行或一段表格）
+PARSE_CONTEXT_BLOCKS = 6   # 分块时带上前面几行作为上下文，只展示、不要求输出
+
+
+def classify_lines_by_ai(db: Session, text: str, *, title: str = "", order_id: str | None = None,
+                         user_id: int | None = None) -> dict[int, str]:
+    """需求书原文逐行归类：返回 {块编号: 标签}（块编号见 importer.iter_blocks）。
+
+    原文较长时分块请求。AI 给出的标签只决定文字放在哪一章；漏标、错标、乱标的行由
+    importer.build_from_labels 兜底（跟着上一条内容走），不会丢内容。
+    """
+    from .importer import PARSE_LABELS, iter_blocks
+
+    blocks = iter_blocks(str(text or "").splitlines())
+    labels: dict[int, str] = {}
+    for start in range(0, len(blocks), PARSE_CHUNK_BLOCKS):
+        chunk = blocks[start:start + PARSE_CHUNK_BLOCKS]
+        shown = blocks[max(0, start - PARSE_CONTEXT_BLOCKS):start] + chunk
+        content = deepseek_chat(
+            db, PARSE_SYSTEM_PROMPT,
+            PARSE_LABEL_PROMPT.format(title=title or "（未提供）", lines="\n".join(f"{b.no}| {b.text}" for b in shown)),
+            max_tokens=min(8192, 40 * len(chunk) + 400),
+            temperature=0.1, scene="docparse", order_id=order_id, user_id=user_id, json_mode=True,
+        )
+        raw, _strategy = _loads_repair(content)
+        got = raw.get("labels") if isinstance(raw, dict) else None
+        if not isinstance(got, dict):
+            raise AIGenerationError("AI 归类结果不是要求的 JSON 对象")
+        wanted = {b.no for b in chunk}
+        picked: dict[int, str] = {}
+        for no, label in got.items():
+            try:
+                no = int(no)
+            except (TypeError, ValueError):
+                continue
+            if no in wanted and isinstance(label, str) and label in PARSE_LABELS:
+                picked[no] = label
+        if len(picked) < len(wanted) * 0.5:
+            raise AIGenerationError(f"AI 归类结果不完整（{len(picked)}/{len(wanted)} 行），已放弃本次解析")
+        labels.update(picked)
+    return labels
