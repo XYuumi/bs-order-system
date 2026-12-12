@@ -273,19 +273,19 @@
                   <div class="empty-icon"><Icon icon="ri:file-text-line" /></div>
                   <div class="empty-title">还没有需求书</div>
                   <div class="empty-sub">输入题目后一键生成，可在网页中编辑并导出 Word（格式统一）</div>
-                  <div v-if="(auth.isStaffView || auth.isAgent) && hasSourceMaterial" class="empty-sub src-hint">
+                  <div class="empty-sub src-hint">
                     <Icon icon="ri:file-paper-2-line" />
-                    <template v-if="directApply">
-                      已附带{{ sourceMaterialText }}，点击下方按钮<b>解析原文</b>：整理成九章需求书，文字取自原文、不改写
-                    </template>
-                    <template v-else>已附带{{ sourceMaterialText }}，生成时将以此为准（而非仅凭题目）</template>
+                    <span v-if="systemImport">系统九章 JSON 将直接导入，不调用 AI，也不合并补充要点。</span>
+                    <span v-else-if="directApply">优先按原文整理。{{ aiReady ? '必要时由 AI 辅助归类。' : '无法整理时保留原文。' }}不合并补充要点，不回填技术栈。</span>
+                    <span v-else-if="!aiReady">AI 未配置。纯模板仅使用题目和技术栈，不读取原始文档或补充要点。</span>
+                    <span v-else>AI 将根据题目{{ hasSourceMaterial ? '与' + sourceMaterialText : '' }}起草需求书。{{ order.tech_stack ? '请核对正文与已填偏好是否一致。' : '技术栈留空时，将尝试从第八章回填。' }}</span>
                   </div>
                   <div class="empty-btns">
-                    <el-button type="primary" :loading="generatingMode === 'auto'" :disabled="generating" @click="generate('auto')">
+                    <el-button v-if="canGenerate" type="primary" :loading="generatingMode === 'auto'" :disabled="generating" @click="generate('auto')">
                       <Icon :icon="directApply ? 'ri:file-search-line' : 'ri:flashlight-line'" />
-                      {{ directApply ? '解析上传文档' : (aiReady ? 'AI 智能生成（DeepSeek）' : 'AI 未配置，将使用模板生成') }}
+                      {{ systemImport ? '导入九章 JSON' : directApply ? '解析上传文档' : 'AI 智能生成（DeepSeek）' }}
                     </el-button>
-                    <el-button :loading="generatingMode === 'template'" :disabled="generating" @click="generate('template')">纯模板生成</el-button>
+                    <el-button :type="canGenerate ? 'default' : 'primary'" :loading="generatingMode === 'template'" :disabled="generating" @click="generate('template')">纯模板生成</el-button>
                     <el-button :disabled="generating" @click="uploadReplaceRequirement">上传需求书</el-button>
                     <el-button :disabled="generating" @click="openVersions"><Icon icon="ri:history-line" />历史版本</el-button>
                   </div>
@@ -303,7 +303,7 @@
                   <span class="text-2">更新于 {{ fmt(order.requirement_updated_at) }}</span>
                   <span
                     v-if="auth.isStaffView && hasSourceMaterial"
-                    class="src-badge" :title="directApply ? '重新解析将以上传的原文为准整理成九章需求书（文字取自原文、不改写；格式有出入时由 AI 辅助归类）' : `重新生成将基于${sourceMaterialText}`"
+                    class="src-badge" :title="systemImport ? '直接导入九章 JSON，不合并额外要点' : directApply ? '按原文整理，不合并额外要点或回填技术栈' : !aiReady ? '纯模板不使用原始资料' : `重新生成将基于${sourceMaterialText}`"
                   ><Icon icon="ri:file-paper-2-line" /> 原始需求</span>
                   <div class="doc-btns">
                     <el-button size="small" type="primary" @click="downloadDoc">
@@ -315,7 +315,7 @@
                     <el-button v-if="auth.isStaffView || auth.isAgent" size="small" :disabled="generating" @click="router.push(`/orders/${order.id}/doc`)">
                       <Icon icon="ri:edit-line" /> 编辑内容
                     </el-button>
-                    <el-button v-if="auth.isStaffView || auth.isAgent" size="small" :loading="generatingMode === 'auto'" :disabled="generating" @click="generate('auto')">{{ directApply ? '重新解析原文' : '重新生成' }}</el-button>
+                    <el-button v-if="auth.isStaffView || auth.isAgent" size="small" :loading="generatingMode === 'auto'" :disabled="generating" @click="generate(canGenerate ? 'auto' : 'template')">{{ systemImport ? '重新导入 JSON' : directApply ? '重新解析原文' : aiReady ? 'AI 重新生成' : '用模板替换' }}</el-button>
                     <el-button size="small" @click="openVersions"><Icon icon="ri:history-line" /> 历史版本</el-button>
                     <el-button size="small" type="warning" plain :disabled="generating" @click="uploadReplaceRequirement()">
                       <Icon icon="ri:upload-2-line" /> 上传替换
@@ -582,7 +582,7 @@
             <el-radio value="direct">解析原文（整理成九章需求书）</el-radio>
           </el-radio-group>
           <div class="text-3" style="font-size: 11.5px; margin-top: 2px">
-            切换后点击需求书页签的「重新生成 / 重新解析原文」生效
+            保存后到需求书页签操作。系统九章 JSON 始终直接导入，解析原文和直接导入均不合并补充要点。
           </div>
         </el-form-item>
         <el-form-item label="备注">
@@ -1018,8 +1018,11 @@ const sourceMaterialText = computed(() => {
 })
 // 解析原文：把上传的需求书原文整理成九章（文字取自原文、不改写）
 const directApply = computed(() =>
-  order.value?.source_apply_mode === 'direct' && !!order.value?.source_requirement,
+  order.value?.requirement_action === 'parse' ||
+  (!order.value?.requirement_action && order.value?.source_apply_mode === 'direct' && !!order.value?.source_requirement),
 )
+const systemImport = computed(() => order.value?.requirement_action === 'import')
+const canGenerate = computed(() => systemImport.value || directApply.value || aiReady.value)
 
 function filesOf(cat) {
   return (order.value?.files || []).filter((f) => f.category === cat)
@@ -1097,9 +1100,24 @@ async function reload(seq = loadSeq) {
 async function generate(mode) {
   const seq = loadSeq
   if (generating.value) return
+  if (order.value?.has_requirement || (mode === 'template' && hasSourceMaterial.value)) {
+    const action = mode === 'template' ? '纯模板只使用题目和技术栈，不会采用原始文档或补充要点。'
+      : systemImport.value ? '将重新导入九章 JSON，不合并补充要点。'
+      : directApply.value ? '将重新整理原文，必要时由 AI 辅助归类，不合并补充要点。'
+      : '将调用 AI 重新起草需求书。'
+    const warning = order.value?.has_requirement ? '成功后替换当前稿，旧稿将保留在历史版本中。' : ''
+    try {
+      await ElMessageBox.confirm(action + warning, '确认生成需求书', {
+        confirmButtonText: '继续', cancelButtonText: '取消', type: 'warning',
+      })
+    } catch { return }
+    if (seq !== loadSeq || generating.value) return
+  }
   generatingMode.value = mode
   try {
-    const data = await http.post(`/orders/${orderId.value}/requirement/generate`, { mode }, { timeout: 300000 })
+    // 显式起草，避免配置在点击后变化时旧版 auto 兼容分支自动切到模板。
+    const requestMode = mode === 'auto' && !directApply.value && !systemImport.value ? 'ai' : mode
+    const data = await http.post(`/orders/${orderId.value}/requirement/generate`, { mode: requestMode }, { timeout: 300000 })
     if (seq !== loadSeq) return
     if (data.source === 'ai') ElMessage.success('AI 生成完成，可在线编辑或直接下载')
     else if (data.parser === 'raw') {
@@ -1108,9 +1126,13 @@ async function generate(mode) {
     } else if (data.parser) {
       // 解析原文成功：说明是规则解析还是 AI 辅助归类（后者需要用户核对章节归属）
       ElMessage.success({ message: data.note, duration: data.parser === 'ai' ? 9000 : 5000, showClose: true })
-    } else ElMessage.success(data.note || '模板生成完成')
+    } else if (data.source === 'template' && data.note) ElMessage.warning(data.note)
+    else ElMessage.success(data.note || '模板生成完成')
     await reload()
     tab.value = 'doc'
+  } catch (err) {
+    // 失败提示已由请求拦截器展示。冲突时同步最新稿件，其他失败保持当前预览。
+    if (seq === loadSeq && err.response?.status === 409) await reload()
   } finally {
     if (seq === loadSeq) generatingMode.value = ''
   }
@@ -1554,7 +1576,8 @@ function uploadReplaceRequirement() {
     try {
       const res = await http.post(`/orders/${orderId.value}/requirement/upload`, fd, { timeout: 120000 })
       if (seq !== loadSeq) return
-      ElMessage.success(res.note || '需求书已替换')
+      if (res.parser === 'raw') ElMessage.warning(res.note)
+      else ElMessage.success(res.note || '需求书已替换')
       reload()
     } catch (err) {
       ElMessage.error(err?.response?.data?.detail || '上传失败，请检查文件格式')

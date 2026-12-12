@@ -43,7 +43,7 @@ def tech_label_from_doc(document: dict) -> str | None:
         # 数据采集/开发语言/数据处理/可视化/Web 展示 等，避免漏识别导致标签只剩数据库
         if any(k in layer for k in ("后端", "前端", "数据库", "采集", "框架", "语言", "数据处理", "可视化", "展示", "容器", "服务")):
             tech = str(row[1]).strip()
-            if tech and tech not in picks:
+            if tech and tech not in {"无", "待定", "未指定", "待确认", "技术选型", "-", "暂无"} and tech not in picks:
                 picks.append(tech)
         if len(picks) >= 3:
             break
@@ -58,8 +58,9 @@ CHAPTER_HEADINGS = {
     "rules": "六、业务规则",
     "data_scope": "七、数据范围",
     "tech": "八、技术架构",
-    "database": "九、数据库设计（MySQL 8.0）",
+    "database": "九、数据库设计",
 }
+LEGACY_DATABASE_HEADING = "九、数据库设计（MySQL 8.0）"
 
 
 def build_empty_doc(title: str) -> dict:
@@ -92,30 +93,118 @@ def short_name(title: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 技术栈预设：与既有工程三套主流方案对齐
+# 技术栈预设：题目和技术偏好里的明确选型优先
 # ---------------------------------------------------------------------------
 
+_BACKENDS = {
+    "jsp": r"JSP|Servlet|Java\s*Web",
+    "springboot": r"Spring[ ._-]*Boot",
+    "spring": r"Spring",
+    "django": r"Django",
+    "fastapi": r"FastAPI",
+    "flask": r"Flask",
+    "node": r"Node\.?\s*JS|Express(?:\.js)?|Nest(?:\.js|JS)|Koa(?:\.js)?",
+    "swing": r"Swing",
+}
+_DATABASES = r"PostgreSQL|Postgres|MySQL|MariaDB|SQLite|MongoDB|SQL\s*Server|MSSQL|Oracle|DuckDB|Redis"
+_FRONTENDS = r"微信小程序|小程序|Vue(?:\.js)?|React(?:\s+Native|\.js)?|Next\.js|Angular|Svelte(?:Kit)?|uni-app"
+_LANGUAGES = r"Python|JavaScript|TypeScript|Java|PHP|C#|C\+\+|Golang|Rust"
+
+
+def _tech_matches(source: str, names: str) -> list[str]:
+    pattern = rf"(?<![a-z0-9_])(?:{names})(?:[ \t]*v?\d+(?:\.(?:\d+|x))*)?(?![a-z0-9_])"
+    return [match.group() for match in re.finditer(pattern, source, re.IGNORECASE)]
+
+
+def _preferred_tech(title: str, preference: str, names: str) -> list[str]:
+    return _tech_matches(title, names) or _tech_matches(preference, names)
+
+
+def _backend_choice(source: str) -> tuple[str | None, list[str]]:
+    for key, names in _BACKENDS.items():
+        matches = _tech_matches(source, names)
+        if matches:
+            return key, matches
+    return None, []
+
+
+def _database_family(source: str) -> str:
+    match = _database_preference(source)
+    name = re.sub(r"\s*v?\d.*$", "", match, flags=re.IGNORECASE).lower().replace(" ", "")
+    return "postgresql" if name == "postgres" else name
+
+
+def selection_conflict(title: str, preference: str | None, rows: list, db_intro: str) -> bool:
+    """只阻止可以明确判定的单一框架/数据库冲突，不推断未提到的选型。"""
+    expected = _backend_choice(title)[0] or _backend_choice(preference or "")[0]
+    frameworks = {_backend_choice(value)[0] for layer, value, *_ in rows
+                  if "后端" in layer or "服务端" in layer or "桌面" in layer}
+    frameworks.discard(None)
+    if expected and len(frameworks) == 1 and expected not in frameworks:
+        if not (expected == "spring" and "springboot" in frameworks):
+            return True
+    requested = _database_family(title) or _database_family(preference or "")
+    selected = {_database_family(value) for layer, value, *_ in rows if "数据库" in layer or "数据存储" in layer}
+    selected.discard("")
+    if len(selected) > 1:
+        return False
+    described = {_database_family(value) for value in _tech_matches(db_intro, _DATABASES)}
+    described.discard("redis")
+    if len(described) > 1:
+        return False
+    return len((selected | described | {requested}) - {"", "redis"}) > 1
+
+
 def _stack_preset(tech_stack: str | None, title: str = "") -> dict:
-    """技术栈预设路由：关键词同时参考 偏好+题目。
+    preference = (tech_stack or "").strip()
+    backend, selected = _backend_choice(title)
+    if not backend:
+        backend, selected = _backend_choice(preference)
+    presets = {"jsp": _preset_jsp, "springboot": _preset_springboot, "django": _preset_django}
+    language = _preferred_tech(title, preference, _LANGUAGES)
+    frontend = _preferred_tech(title, preference, _FRONTENDS)
+    subject = re.match(r"^(?:基于|采用|使用)\s*(.{1,40}?)的", title)
+    explicit = preference or (subject[1] if subject else "")
+    if backend in presets:
+        preset = presets[backend]()
+        if any(re.search(r"\d", value) for value in selected):
+            preset["stack_table"][0][1] = " + ".join(selected)
+    elif not backend and language and language[0].lower().startswith("python") and any(
+        word in f"{title} {preference}" for word in ("爬虫", "爬取", "采集", "分析", "舆情", "口碑", "趋势", "满意度", "可视化")
+    ):
+        preset = _preset_py_analysis()
+    elif backend or frontend or language or explicit or _tech_matches(title, _DATABASES):
+        rows = []
+        if selected:
+            layer = {"swing": "桌面界面框架", "node": "后端技术"}.get(backend, "后端框架")
+            rows.append([layer, " + ".join(selected), ""])
+        if explicit:
+            known = "|".join((*_BACKENDS.values(), _DATABASES, _FRONTENDS, _LANGUAGES))
+            for term in re.split(r"(?<!\+)\+(?!\+)|[,，、;；]", explicit):
+                term = term.strip()
+                if term and not _tech_matches(term, known):
+                    rows.append(["技术偏好", term, ""])
+        preset = {
+            "stack_table": rows,
+            "structure": [{"dir": "src/", "desc": "应用源代码"}, {"dir": "docs/", "desc": "项目文档"}],
+        }
+    else:
+        preset = _preset_springboot()
 
-    历史 bug：偏好留空时一律落回 SpringBoot 默认，导致「基于Python的…」题目
-    生成 SpringBoot 文档。现在题目指明 Python/JSP 等同样生效；Java 系关键词
-    优先级最高，防止「基于SpringBoot的…可视化系统」被"可视化"误判为 Python 系。
-    """
-    ts = f"{tech_stack or ''} {title or ''}".lower()
-    is_jsp = any(k in ts for k in ("jsp", "servlet", "javaweb", "java web"))
-    is_java = is_jsp or any(k in ts for k in ("spring", "maven", "tomcat")) or bool(re.search(r"\bjava\b", ts))
-    is_py = any(k in ts for k in ("python", "django", "flask", "fastapi", "scrapy"))
-
-    if is_jsp:
-        return _preset_jsp()
-    if is_java and not is_py:
-        return _preset_springboot()
-    if is_py and any(k in ts for k in ("爬虫", "爬取", "采集", "数据分析", "数据采集", "舆情", "口碑", "趋势", "满意度", "可视化", "分析")):
-        return _preset_py_analysis()
-    if is_py:
-        return _preset_django()
-    return _preset_springboot()
+    rows = preset["stack_table"]
+    for values, layer in ((language, "开发语言"), (frontend, "前端技术")):
+        if values:
+            row = next((r for r in rows if r[0] == layer or (layer == "前端技术" and r[0] == "前端框架")), None)
+            if row:
+                row[1:] = [" + ".join(values), ""]
+            else:
+                rows.append([layer, " + ".join(values), ""])
+    if frontend:
+        rows[:] = [row for row in rows if row[0] != "模板引擎"]
+        for entry in preset["structure"]:
+            if entry["dir"] == "frontend/":
+                entry["desc"] = "前端工程：页面、交互与接口调用"
+    return preset
 
 
 def _preset_py_analysis() -> dict:
@@ -138,7 +227,6 @@ def _preset_py_analysis() -> dict:
             {"dir": "docs/", "desc": "项目文档：需求书、部署说明等"},
             {"dir": "start.bat / start.sh", "desc": "一键启动脚本"},
         ],
-        "backend_name": "Python 数据采集与分析服务",
     }
 
 
@@ -162,7 +250,6 @@ def _preset_django() -> dict:
             {"dir": "docs/", "desc": "项目文档：需求书、部署说明等"},
             {"dir": "start.bat / start.sh", "desc": "一键启动脚本"},
         ],
-        "backend_name": "Django 后端",
     }
 
 
@@ -185,7 +272,6 @@ def _preset_jsp() -> dict:
             {"dir": "docs/", "desc": "项目文档：需求书、部署说明等"},
             {"dir": "deploy.bat / deploy.sh", "desc": "一键部署脚本"},
         ],
-        "backend_name": "JSP 后端",
     }
 
 
@@ -209,19 +295,35 @@ def _preset_springboot() -> dict:
             {"dir": "docs/", "desc": "项目文档：需求书、部署说明等"},
             {"dir": "deploy.bat / deploy.sh", "desc": "一键部署脚本（含环境检查）"},
         ],
-        "backend_name": "SpringBoot 后端",
     }
 
 
-def build_template_doc(title: str, tech_stack: str | None = None) -> dict:
+def _database_preference(source: str) -> str:
+    matches = _tech_matches(source, _DATABASES)
+    return next((name for name in matches if not name.lower().startswith("redis")), matches[0] if matches else "")
+
+
+def build_template_doc(title: str, tech_stack: str | None = None, *, database: str | None = None) -> dict:
+    title = title or ""
     name = short_name(title)
     preset = _stack_preset(tech_stack, title)
-    bk = preset["backend_name"]
+    rows = preset["stack_table"]
+    database_row = next((row for row in rows if row[0] == "数据库"), None)
+    if database is None:
+        database = _database_preference(title) or _database_preference(tech_stack or "")
+        if not database and database_row:
+            database = database_row[1]
+    if database_row and not database:
+        rows.remove(database_row)
+    elif database and not database_row:
+        rows.append(["数据库", database, ""])
+    elif database_row and database != database_row[1]:
+        database_row[1:] = [database, ""]
 
     goal = [
         f"随着信息化建设的不断推进，传统人工管理模式在{short_name(title).replace('管理系统', '').replace('系统', '') or '相关业务'}领域暴露出效率低、易出错、数据难以沉淀等问题。"
-        f"本文档描述的「{name}」旨在通过一套完整的线上管理系统，将分散的业务流程统一到Web平台，实现业务数据的规范化登记、流转、审核与统计。",
-        f"系统围绕「注册登录—信息维护—业务办理—审核流转—数据统计」的业务闭环展开，采用{bk}与MySQL数据库相结合的技术组合，"
+        f"本文档描述的「{name}」旨在将分散的业务流程统一到应用中，实现业务数据的规范化登记、流转、审核与统计。",
+        "系统围绕「注册登录—信息维护—业务办理—审核流转—数据统计」的业务闭环展开，"
         "为各类角色的日常操作提供统一入口，并保障数据的一致性与安全性。",
         "本系统定位为计算机专业毕业设计作品，功能覆盖前台用户端与后台管理端，"
         "可为毕业论文撰写、系统测试与答辩演示提供完整的工程支撑。",
@@ -230,8 +332,8 @@ def build_template_doc(title: str, tech_stack: str | None = None) -> dict:
     scope = [
         f"前台用户端：面向普通用户，提供注册登录、信息浏览、业务申请、个人中心等自助服务功能。",
         f"后台管理端：面向管理员，提供用户管理、业务数据管理、审核处理、公告发布与数据统计等管理功能。",
-        f"{bk}：提供 RESTful 接口、业务逻辑处理、权限控制与数据持久化。",
-        "数据存储层：基于 MySQL 8.0 的数据库设计，涵盖用户、业务、日志等数据实体。",
+        "应用服务：提供业务逻辑处理、权限控制与数据持久化。",
+        "数据存储层：涵盖用户、业务、日志等数据实体。",
     ]
 
     roles = [
@@ -436,6 +538,32 @@ def build_template_doc(title: str, tech_stack: str | None = None) -> dict:
         },
     ]
 
+    engine = database.lower()
+    if engine.startswith("mysql"):
+        database_intro = f"数据库采用 {database}，存储引擎 InnoDB，字符集 utf8mb4。"
+        field_types = {}
+    elif engine.startswith("mariadb"):
+        database_intro = f"数据库采用 {database}。"
+        field_types = {}
+    elif engine.startswith("postgres"):
+        database_intro = f"数据库采用 {database}。"
+        field_types = {"TINYINT": "SMALLINT", "DATETIME": "TIMESTAMP"}
+    elif engine.startswith("sqlite"):
+        database_intro = f"数据库采用 {database}，使用 INTEGER 主键，时间字段以文本保存。"
+        field_types = {"BIGINT": "INTEGER", "TINYINT": "INTEGER", "INT": "INTEGER", "DATETIME": "TEXT", "VARCHAR": "TEXT"}
+    elif not database:
+        database_intro = "下表列出核心数据实体及逻辑字段，物理字段类型随存储选型确定。"
+        field_types = {"BIGINT": "整数", "TINYINT": "整数", "INT": "整数", "DATETIME": "日期时间", "VARCHAR": "文本", "TEXT": "文本"}
+    else:
+        database_intro = f"数据存储采用 {database}，具体结构根据业务实体与访问方式设计。"
+        field_types = {}
+        database_tables = []
+        preset["structure"] = [entry for entry in preset["structure"] if entry["dir"] != "sql/"]
+
+    for table in database_tables:
+        for column in table["columns"]:
+            column[1] = field_types.get(column[1].partition("(")[0], column[1])
+
     return {
         "title": doc_title(title),
         "chapters": {
@@ -448,14 +576,13 @@ def build_template_doc(title: str, tech_stack: str | None = None) -> dict:
             "data_scope": {"heading": CHAPTER_HEADINGS["data_scope"], "items": data_scope},
             "tech": {
                 "heading": CHAPTER_HEADINGS["tech"],
-                "intro": f"系统采用前后端分离架构，结合成熟稳定的技术选型，保证{name}的可维护性与可扩展性。",
-                "stack_table": preset["stack_table"],
+                "intro": f"以下列出{name}的技术选型与项目结构。",
+                "stack_table": rows,
                 "structure": preset["structure"],
             },
             "database": {
                 "heading": CHAPTER_HEADINGS["database"],
-                "intro": "数据库统一采用 MySQL 8.0，存储引擎 InnoDB，字符集 utf8mb4；"
-                         "主键使用 BIGINT 自增，业务表统一包含创建时间、更新时间审计字段。",
+                "intro": database_intro,
                 "tables": database_tables,
             },
         },
@@ -506,10 +633,30 @@ def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -
     if not isinstance(raw, dict):
         return build_template_doc(title, tech_stack)
 
-    verbatim = raw.get("mode") in ("imported", "ai_imported")
-    fallback = build_empty_doc(title) if verbatim else build_template_doc(title, tech_stack)
-
     raw_chapters = raw.get("chapters") if isinstance(raw.get("chapters"), dict) else {}
+    verbatim = raw.get("mode") in ("imported", "ai_imported")
+    if verbatim:
+        fallback = build_empty_doc(title)
+    else:
+        raw_tech = raw_chapters.get("tech")
+        raw_db = raw_chapters.get("database")
+        stack = _as_table(raw_tech.get("stack_table")) if isinstance(raw_tech, dict) else []
+        database_label = next((value for layer, value, *_ in stack if value and (
+            "数据库" in layer or "数据存储" in layer
+        )), "")
+        if not database_label and isinstance(raw_db, dict):
+            database_label = _database_preference(_intro(raw_db, ""))
+            heading = raw_db.get("heading")
+            if not database_label and isinstance(heading, str) and heading != LEGACY_DATABASE_HEADING:
+                database_label = _database_preference(heading)
+        if not database_label:
+            database_label = _database_preference(title or "") or _database_preference(tech_stack or "")
+        # 已有选型而未指定数据库时，用逻辑字段作兜底，避免引入预设的 MySQL。
+        known_database_content = isinstance(raw_db, dict) and bool(raw_db.get("tables") or _intro(raw_db, ""))
+        fallback = build_template_doc(
+            title, tech_stack, database=database_label or ("" if stack or known_database_content else None),
+        )
+
     document_title = str(raw.get("title") or doc_title(title)).strip()
     chapters: dict = {}
 
@@ -610,7 +757,7 @@ def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -
         "heading": CHAPTER_HEADINGS["tech"],
         "intro": _intro(src, fb_tech["intro"]),
         "stack_table": stack or fb_tech["stack_table"],
-        "structure": structure or fb_tech["structure"],
+        "structure": structure or ([] if stack else fb_tech["structure"]),
     }
 
     # 九、数据库设计

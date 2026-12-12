@@ -129,12 +129,13 @@
             <div class="ai-row">
               <span class="ai-label">推荐项目类型</span>
               <ProjectTypeTag :project-type="analysis.project_type" />
+              <el-button size="small" link type="primary" aria-label="采用推荐项目类型" :disabled="submitting" @click="form.project_type = analysis.project_type">采用</el-button>
               <span v-if="analysis.project_type_reason" class="text-3 ai-reason">{{ analysis.project_type_reason }}</span>
             </div>
             <div v-if="analysis.suggested_tech" class="ai-row">
               <span class="ai-label">推荐技术栈</span>
               <span class="ai-chip mono">{{ analysis.suggested_tech }}</span>
-              <el-button size="small" link type="primary" @click="form.tech_stack = analysis.suggested_tech">采用</el-button>
+              <el-button size="small" link type="primary" aria-label="采用推荐技术栈" :disabled="submitting" @click="form.tech_stack = analysis.suggested_tech">采用</el-button>
             </div>
             <div v-if="analysis.difficulty" class="ai-row">
               <span class="ai-label">难度</span>
@@ -154,7 +155,7 @@
           <div class="oc-sec-head">
             <div class="oc-sec-copy">
               <h3>原始需求 <span class="sec-optional">可选</span></h3>
-              <p>上传客户需求文档或写下口头需求总结，AI 生成需求书时以此为准，而不是仅凭题目</p>
+              <p>上传客户需求文档或记录口头需求，供详情页起草需求书使用</p>
             </div>
           </div>
 
@@ -200,14 +201,19 @@
           </div>
 
           <div v-if="sourceDoc" class="src-apply-mode">
-            <el-checkbox v-model="sourceRefGen">
-              以上传文档为参考，由 AI 重新生成需求书
+            <el-checkbox v-if="!sourceDoc.is_system_json" v-model="sourceRefGen">
+              在详情页起草时由 AI 参考文档重新生成
             </el-checkbox>
-            <div class="text-3 sam-hint">
-              <template v-if="sourceRefGen">AI 会以上传的文档为基准，整理生成本系统九章需求书（内容可能被重新组织）</template>
+            <div class="text-3 field-hint">
+              <template v-if="sourceDoc.is_system_json">
+                起草时直接导入系统需求书。需求要点单独保存，技术栈可手动填写。
+              </template>
+              <template v-else-if="sourceRefGen">
+                {{ sourceDoc.ai_ready ? 'AI 会参考文档与需求要点，改写生成九章需求书。' : '请先配置 AI 以使用参考生成，也可取消勾选解析原文。' }}
+              </template>
               <template v-else>
-                <b>解析原文：</b>把上传的文档整理成九章需求书，文字取自原文、不改写（可逐条编辑、导出 Word）。
-                文档已是九章格式时直接按结构解析；格式有出入时由 AI 辅助归类；都解析不了时按原文展示
+                优先按章节规则整理原文。{{ sourceDoc.ai_ready ? '必要时用 AI 辅助归类，无法归类时展示原文。' : '规则整理失败时展示原文。' }}
+                需求要点单独保存，技术栈可手动填写。
               </template>
             </div>
           </div>
@@ -219,7 +225,7 @@
               :rows="3"
               :maxlength="4000"
               show-word-limit
-              placeholder="例如：要有积分商城；管理员可导出报表；最好用微信小程序；客户强调不要短信功能…… 生成需求书时会逐条体现"
+              placeholder="例如希望有积分商城，管理员能导出报表，优先用微信小程序"
             />
           </el-form-item>
         </section>
@@ -381,10 +387,11 @@
               <el-autocomplete
                 v-model="form.tech_stack" :maxlength="100"
                 :fetch-suggestions="suggestTech"
-                placeholder="留空将由 AI 按题目与需求智能选择"
+                placeholder="例如 Spring Boot + Vue + MySQL"
                 clearable
                 style="width: 100%"
               />
+              <div v-if="!form.tech_stack" class="text-3 field-hint">留空时按空值建单。详情页 AI 起草成功后，有效的技术选型会自动回填。</div>
             </el-form-item>
           </div>
 
@@ -556,17 +563,19 @@ const duplicates = ref([])
 // 原始需求资料：上传文档的解析结果 + 口头需求要点
 const parsing = ref(false)
 const dragging = ref(false)
-const sourceDoc = ref(null) // { filename, chars, text, format_matched, ai_ready, truncated }
-// 上传文档的应用方式：勾选=参考生成（默认，AI 重新组织）；不勾=解析原文（整理成九章，文字不改写）
+const sourceDoc = ref(null)
+// 文本默认用于 AI 参考生成，系统 JSON 在两种模式下都直接导入。
 const sourceRefGen = ref(true)
 const fileInputRef = ref(null)
 
 // 文件卡片上的一句话：这份文档接下来会怎么被使用
 const sourceDocMeta = computed(() => {
-  if (!sourceDoc.value) return ''
-  if (sourceRefGen.value) return sourceDoc.value.format_matched ? '格式匹配，可直接导入' : '将由 AI 转换为本系统格式'
-  if (sourceDoc.value.format_matched) return '已是九章格式，直接解析'
-  return sourceDoc.value.ai_ready ? '解析时由 AI 辅助归类' : '未配置 AI，将按原文展示'
+  const doc = sourceDoc.value
+  if (!doc) return ''
+  if (doc.is_system_json) return '系统需求书 JSON'
+  if (sourceRefGen.value) return doc.format_matched ? '已识别九章格式' : '已提取需求原文'
+  if (doc.format_matched) return '已识别九章格式，优先按规则整理'
+  return doc.ai_ready ? '必要时由 AI 辅助归类' : '未配置 AI，可按原文展示'
 })
 
 let dupTimer = null
@@ -869,7 +878,6 @@ async function doAnalyze() {
     ElMessage.warning('请先输入至少 2 个字的题目')
     return
   }
-  const previousType = form.project_type
   const seq = ++aiSeq
   analyzing.value = true
   analysis.value = null
@@ -877,14 +885,11 @@ async function doAnalyze() {
   try {
     const data = await http.post('/orders/ai/analyze-title', { title }, { timeout: 60000 })
     if (seq !== aiSeq) return
-    if (!data.analysis) {
+    if (!PROJECT_TYPES.some((p) => p.value === data?.analysis?.project_type)) {
       aiError.value = '未获取到分析结果，请重试或手动选择'
       return
     }
     analysis.value = data.analysis
-    if (form.project_type === previousType && PROJECT_TYPES.some((p) => p.value === data.analysis.project_type)) {
-      form.project_type = data.analysis.project_type
-    }
     ElMessage.success('AI 分析完成')
   } catch {
     if (seq === aiSeq) aiError.value = '分析失败，可重试或手动选择项目类型与品质'
@@ -1269,8 +1274,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-sm);
   background: var(--card-2); border: 1px solid var(--border);
 }
-.sam-hint { font-size: 11.5px; margin-top: 4px; line-height: 1.55; }
-.sam-hint b { color: var(--brand); font-weight: 600; }
+.field-hint { font-size: 11.5px; margin-top: 4px; line-height: 1.55; }
 
 /* ===== 摘要 ===== */
 .oc-aside {

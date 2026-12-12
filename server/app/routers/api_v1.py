@@ -338,33 +338,17 @@ async def api_upload_requirement(
     from datetime import datetime
 
     from .orders import read_requirement_file, snapshot_requirement
-    from ..services.docgen.extract import is_our_doc
-    from ..services.docgen.importer import text_to_doc
+    from ..services.docgen.parse import parse_upload
 
     _limit(request, user)
     order = _own_order(db, user, order_id)
 
     filename, text, _, _ = await read_requirement_file(file)
 
-    document = None
+    result = parse_upload(order.title, text)
+    document = result.document
     source = "manual"
-    note = ""
-    try:
-        parsed = json.loads(text)
-        if is_our_doc(parsed):
-            document = docgen.normalize_doc(parsed, order.title, order.tech_stack)
-            note = "已导入系统格式需求书（九章结构原样保留）"
-    except (ValueError, TypeError):
-        pass
-
-    if document is None:
-        imported = text_to_doc(order.title, text)
-        if imported is not None:
-            document = imported
-            note = "已将上传文档解析为九章结构（内容未改写，可逐条编辑）"
-        else:
-            document = docgen.build_raw_doc(order.title, text)
-            note = "上传文档按原文展示（未识别出章节结构）"
+    note = result.note
 
     if order.requirement:
         snapshot_requirement(db, order, user, remark="API 上传替换前快照")
@@ -381,6 +365,7 @@ async def api_upload_requirement(
         "order_id": order.id,
         "ok": True,
         "note": note,
+        "parser": result.parser,
         "mode": document.get("mode", ""),
         "requirement": document,
         "hint": "整体替换完成；修改前内容已存入历史版本，可用 PATCH /requirement 做后续小改",

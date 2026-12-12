@@ -102,7 +102,7 @@ _ITEM_CHAPTERS = ("scope", "scenarios", "rules", "data_scope")
 _TECH_SECTION = re.compile(r"^\d{1,2}\.\d{1,2}\s*(?:技术栈|技术选型|技术架构|技术说明|项目结构|目录结构|目录说明)\s*$")
 # 文档里确实没有信息量的行：页码、页眉页脚、目录标题、分隔线
 _NOISE_LINE = re.compile(
-    r"^(?:第\s*\d+\s*页.*|.*共\s*\d+\s*页|目\s*录|[\d\s]*[-=*~_·.．…]{3,}|\d{1,4})$"
+    r"^(?:第\s*\d+\s*页.*|.*共\s*\d+\s*页|目\s*录|[\d\s]*[-=*~_·.．…]{3,})$"
 )
 _TOC_LINE = re.compile(r"[.．·…]{4,}\s*\d{0,4}$")  # 目录条目：点线引导 + 页码
 _TABLE_PREFIX = re.compile(r"^(?:表名|表)\s*[:：]\s*")
@@ -343,9 +343,9 @@ def _table_name(line: str) -> str:
 
 
 def _is_noise(line: str) -> bool:
-    """确实没有信息量的行：页码 / 页眉页脚 / 目录条目 / 分隔线 / 一两个字符的装饰行。"""
+    """确实没有信息量的行：页码 / 页眉页脚 / 目录条目 / 分隔线。"""
     text = line.strip()
-    return len(text) <= 2 or bool(_NOISE_LINE.match(text)) or bool(_TOC_LINE.search(text))
+    return bool(_NOISE_LINE.match(text) or _TOC_LINE.search(text))
 
 
 def _split_md_row(line: str) -> list[str]:
@@ -406,6 +406,22 @@ def _default_module(ch: dict) -> dict:
     """功能点直接写在分组下（没有模块标题）时，归入一个以分组名命名的模块。"""
     name = ch["functions"]["groups"][-1]["name"] if ch["functions"]["groups"] else "功能需求"
     return _new_module(ch, "功能点" if name == "功能需求" else name)
+
+
+def _keep_standalone_functions(ch: dict) -> None:
+    """没有子项的分组标题以功能点保留，连续的独立条目放在一起。"""
+    groups: list[dict] = []
+    standalone: list[str] | None = None
+    for group in ch["functions"]["groups"]:
+        if group["modules"]:
+            groups.append(group)
+            standalone = None
+            continue
+        if standalone is None:
+            standalone = []
+            groups.append({"name": "功能需求", "modules": [{"name": "功能点", "points": standalone}]})
+        standalone.append(group["name"])
+    ch["functions"]["groups"] = groups
 
 
 def _inline_function(ch: dict, line: str) -> dict | None:
@@ -605,7 +621,7 @@ def text_to_doc(title: str, text: str) -> dict | None:
             _add_intro(ch, "database", item)
         i += 1
 
-    ch["functions"]["groups"] = [g for g in ch["functions"]["groups"] if g["modules"]]
+    _keep_standalone_functions(ch)
     # 识别度：至少两个明确章节，或一个章节 + 至少一张表
     if len(scan.keys) >= 2 or (len(scan.headings) == 1 and (ch["tech"]["stack_table"] or ch["database"]["tables"])):
         return doc
@@ -651,11 +667,9 @@ def iter_blocks(lines: list[str]) -> list[SourceBlock]:
 
 
 def _looks_like_heading(line: str) -> bool:
-    """章标题的形态：带章级序号的短行（第X章 / 一、/（一）/ 1.），或「8.1 技术栈」这类带子级编号的短标签行。"""
-    text = line.strip()
-    if _chapter_candidate(text) is not None:
-        return True
-    return bool(_SUB_NUM.match(text)) and len(text) <= 20 and not _SENTENCE_PUNCT.search(text)
+    """AI 只可省略有明确章标题格式的行，普通编号条目仍保留。"""
+    candidate = _chapter_candidate(line)
+    return bool(candidate and (candidate[0] != "ar" or re.match(r"^#{1,6}\s+", line.strip())))
 
 
 def ai_skipped_lines(lines: list[str], labels: dict[int, str]) -> set[int]:
@@ -798,7 +812,7 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
         elif label == "database.table":
             cur_item = "database.intro"  # 表标题之后漏标的文字行多半是该表的说明
             db_table_name = _table_name(raw)
-    ch["functions"]["groups"] = [g for g in ch["functions"]["groups"] if g["modules"]]
+    _keep_standalone_functions(ch)
     return doc
 
 
@@ -808,7 +822,7 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
 
 def _doc_strings(obj) -> list[str]:
     if isinstance(obj, dict):
-        return [s for v in obj.values() for s in _doc_strings(v)]
+        return [s for k, v in obj.items() if k not in {"heading", "mode", "title"} for s in _doc_strings(v)]
     if isinstance(obj, list):
         return [s for v in obj for s in _doc_strings(v)]
     return [obj] if isinstance(obj, str) else []
@@ -818,16 +832,21 @@ def _squash(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
-def _line_kept(item: str, flat: str) -> int:
+_CLAUSE_SEP = re.compile(r"[，；。！？、,;:.：．（）()「」“”]+")
+
+
+def _line_kept(item: str, flat: str, clauses: set[str]) -> int:
     """这一行原文有多少字出现在解析结果里。
 
     整行命中算全部；否则按子句累计，容忍一行被拆进「名称 / 说明」两个键（如目录结构行、
     「角色名：职责」）——没找到的子句才算丢，子句之间的标点不计。
     """
-    if item in flat:
+    parts = [part for part in _CLAUSE_SEP.split(item) if part]
+    if not parts:
+        return len(item) if item in flat else 0
+    if any(len(part) > 2 for part in parts) and item in flat:
         return len(item)
-    lost = sum(len(clause) for clause in re.split(r"[，；。！？、,;:.：．（）()「」“”]+", item)
-               if len(clause) >= 2 and clause not in flat)
+    lost = sum(len(part) for part in parts if part not in (clauses if len(part) <= 2 else flat))
     return len(item) - lost
 
 
@@ -840,7 +859,10 @@ def text_coverage(text: str, doc: dict | None, *, skip_lines: frozenset[int] | s
     """
     lines = str(text or "").splitlines()
     heading_lines = {idx for idx, _ in scan_chapters(lines).headings} | set(skip_lines)
-    flat = _squash("".join(_doc_strings(doc))) if doc else ""
+    values = [_squash(line) for value in _doc_strings(doc) for line in value.splitlines()]
+    flat = "\n".join(values)
+    clauses = {part for value in values for part in _CLAUSE_SEP.split(value) if part}
+    short_cells = {cell for value in values for cell in value.split("；") if 0 < len(cell) <= 2}
     total = covered = 0
     missing: list[str] = []
     first_content = True
@@ -861,7 +883,7 @@ def text_coverage(text: str, doc: dict | None, *, skip_lines: frozenset[int] | s
                         if not cell or re.fullmatch(r"-+", cell):
                             continue
                         total += len(cell)
-                        if cell in flat:
+                        if cell in (short_cells if len(cell) <= 2 else flat):
                             covered += len(cell)
                         else:
                             missing.append(f"表格单元格：{cell}")
@@ -874,7 +896,7 @@ def text_coverage(text: str, doc: dict | None, *, skip_lines: frozenset[int] | s
             # 与解析端一致：去掉行首的列点 / 编号（子标题的编号在解析后由标题文字表达）
             item = _squash(_SUB_NUM.sub("", _SUB_NUM_3.sub("", _BULLET.sub("", stripped))))
             if item:
-                hit = _line_kept(item, flat)
+                hit = _line_kept(item, flat, clauses)
                 total += len(item)
                 covered += hit
                 if hit < len(item):

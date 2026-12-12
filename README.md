@@ -8,7 +8,7 @@
 
 订单全生命周期 · 需求书智能生成 · 交付物管理 · 双价格体系 · 数据看板 · AI 参谋 · 代理开放 API
 
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/version-1.25.3-brightgreen.svg)](CHANGELOG.md) ![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg) ![Element Plus](https://img.shields.io/badge/Element%20Plus-2-409eff.svg) ![FastAPI](https://img.shields.io/badge/FastAPI-Python-009688.svg) ![MySQL 8](https://img.shields.io/badge/MySQL-8.0-4479a1.svg)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/version-1.25.4-brightgreen.svg)](CHANGELOG.md) ![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg) ![Element Plus](https://img.shields.io/badge/Element%20Plus-2-409eff.svg) ![FastAPI](https://img.shields.io/badge/FastAPI-Python-009688.svg) ![MySQL 8](https://img.shields.io/badge/MySQL-8.0-4479a1.svg)
 
 [功能特性](#功能特性) · [界面预览](#界面预览) · [快速开始](#快速开始) · [角色与权限](#角色与权限) · [文档](#更多文档) · [许可证](#许可证)
 
@@ -44,7 +44,7 @@
 
 ### 需求书
 
-- **AI 智能生成**：对接 DeepSeek，按题目与技术栈生成九章结构化需求书；未配置 Key 或调用失败时自动回退到模板生成。
+- **AI 智能生成**：对接 DeepSeek，按题目与技术栈生成九章结构化需求书；生成失败时保留当前需求书和技术栈。未配置密钥时可手动选择纯模板生成。
 - **解析原文**：客户已有需求书时，上传后一键整理成九章结构（可逐节编辑、导出 Word），文字取自原文、不改写。文档本身是九章格式时按章标题直接拆分；格式有出入时由 AI 辅助归类——AI 只判断每一行属于哪一章，文字仍由系统从原文搬运；都解析不了时按原文展示并说明原因。
 - **在线结构化编辑**：项目目标、建设范围、角色定义、核心业务场景、功能需求、业务规则、数据范围、技术架构、数据库设计，逐节编辑。
 - **一键导出 Word**：宋体小四正文、黑体蓝标题、三列表格的规范排版。

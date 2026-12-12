@@ -67,7 +67,7 @@
       </template>
 
       <template v-else-if="key === 'database'">
-        <h4 class="dp-h2">{{ c(key).heading }}</h4>
+        <h4 class="dp-h2">{{ headingOf(key) }}</h4>
         <p class="dp-p" v-if="c(key).intro">{{ c(key).intro }}</p>
         <div v-for="(t, i) in c(key).tables" :key="i">
           <h5 class="dp-h3">9.{{ i + 1 }} {{ t.name }}</h5>
@@ -95,7 +95,7 @@ const CHAPTER_ORDER = ['goal', 'scope', 'roles', 'scenarios', 'functions', 'rule
 const FALLBACK = {
   goal: '一、项目目标', scope: '二、建设范围', roles: '三、角色定义',
   scenarios: '四、核心业务场景', functions: '五、功能需求', rules: '六、业务规则',
-  data_scope: '七、数据范围', tech: '八、技术架构', database: '九、数据库设计（MySQL 8.0）',
+  data_scope: '七、数据范围', tech: '八、技术架构', database: '九、数据库设计',
 }
 
 // 原文直用：与后端 renderer 的标题识别同一套规则，保证预览与导出观感一致
@@ -166,6 +166,7 @@ function c(key) {
   return props.document?.chapters?.[key] || {}
 }
 function headingOf(key) {
+  if (key === 'database' && c(key).heading === '九、数据库设计（MySQL 8.0）') return FALLBACK.database
   return c(key).heading || FALLBACK[key]
 }
 </script>

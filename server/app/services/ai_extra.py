@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
 import httpx
 from sqlalchemy.orm import Session
 
+from ..schemas import PROJECT_TYPES
 from ..urlguard import assert_safe_url
 from .settings_svc import get_setting
 from .docgen.ai import get_ai_config
@@ -19,6 +21,10 @@ from .docgen.ai import get_ai_config
 
 class AIError(Exception):
     pass
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
 
 
 def get_skill(db: Session, key: str) -> dict:
@@ -89,9 +95,12 @@ def _chat(db: Session, system: str, user: str, max_tokens: int = 512,
         pass
 
     try:
-        return resp.json()["choices"][0]["message"]["content"]
-    except (KeyError, IndexError) as exc:
+        content = resp.json()["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise AIError("响应解析失败") from exc
+    if not isinstance(content, str):
+        raise AIError("响应内容必须是文本")
+    return content
 
 
 def analyze_title(db: Session, title: str, user_id: int | None = None) -> dict[str, Any]:
@@ -107,7 +116,7 @@ def analyze_title(db: Session, title: str, user_id: int | None = None) -> dict[s
 {{
   "project_type": "program|thesis|thesis_program",
   "project_type_reason": "一句话理由",
-  "suggested_tech": "推荐技术栈（必须与题目指明的语言/框架一致）",
+  "suggested_tech": "推荐技术栈（最多 100 字，必须与题目指明的语言/框架一致）",
   "difficulty": "简单|中等|偏难",
   "suggested_quality": "white|green|blue",
   "keywords": ["关键词1", "关键词2"]
@@ -120,15 +129,27 @@ def analyze_title(db: Session, title: str, user_id: int | None = None) -> dict[s
 - 推荐技术栈必须与题目匹配：题目含 Python/爬虫/数据分析 → Python 系（如 Requests/Scrapy+pandas+Flask/ECharts 或 Django）；
   题目含 SpringBoot/Java → Java 系；题目含微信小程序 → 小程序+后端；禁止推荐与题目冲突的技术栈"""
 
-    raw = _chat(db, system, user, scene="title", user_id=user_id)
+    clean = _chat(db, system, user, scene="title", user_id=user_id).strip()
+    fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", clean, re.IGNORECASE | re.DOTALL)
+    if fenced:
+        clean = fenced.group(1)
     try:
-        # 尝试去掉可能的 markdown 代码块标记
-        clean = raw.strip()
-        if clean.startswith("```"):
-            clean = clean.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        return json.loads(clean)
-    except json.JSONDecodeError:
-        return {"project_type": "thesis", "project_type_reason": "AI 分析失败，默认纯论文", "suggested_tech": "", "difficulty": "", "suggested_quality": "white", "keywords": []}
+        result = json.loads(clean, parse_constant=_reject_json_constant)
+    except ValueError as exc:
+        raise AIError("AI 题目分析结果必须是 JSON") from exc
+    if not isinstance(result, dict):
+        raise AIError("AI 题目分析结果必须是 JSON 对象")
+    if result.get("project_type") not in PROJECT_TYPES:
+        raise AIError("AI 题目分析返回了无效的项目类型")
+    text_fields = ("project_type_reason", "suggested_tech", "difficulty", "suggested_quality")
+    if any(not isinstance(result.get(field, ""), str) for field in text_fields):
+        raise AIError("AI 题目分析返回了无效的建议内容")
+    if len(result.get("suggested_tech", "")) > 100:
+        raise AIError("AI 题目分析推荐的技术栈超过 100 字")
+    keywords = result.get("keywords", [])
+    if not isinstance(keywords, list) or any(not isinstance(word, str) for word in keywords):
+        raise AIError("AI 题目分析返回了无效的关键词")
+    return {key: result[key] for key in ("project_type", *text_fields, "keywords") if key in result}
 
 
 def order_summary(db: Session, order_data: dict, user_id: int | None = None) -> str:
