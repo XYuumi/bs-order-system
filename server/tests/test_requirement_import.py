@@ -144,6 +144,48 @@ def test_role_heading_alias_does_not_swallow_feature_titles():
         assert [key for _, key in scan_chapters(lines).headings] == ["goal", "roles", "functions"]
 
 
+def test_numbered_function_descriptions_survive_import_and_word_export():
+    from docx import Document
+    from app.services.docgen import render_docx
+    from app.services.docgen.parse import parse_source_text
+
+    long_description = "模块设计参考：" + LONG_DESC
+    functions = (
+        "5.1 图书查询：按书名查询\n"
+        "5.2 借阅: 在线申请\n"
+        "1. 显示到期日\n"
+        "5.3 管理端功能：\n"
+        "5.3.1 借还登记：记录时间 10:30\n"
+        "5.3.2 入库\n"
+        "1. 扫描条码\n"
+        f"5.4 项目结构说明：{long_description}\n"
+    )
+    text = re.sub(r"(?s)(?<=五、功能需求\n).*?(?=六、业务规则)", functions, NINE_CHAPTER_TEXT)
+    parsed = parse_source_text("图书借阅管理系统", text)
+    assert parsed.parser == "rules" and parsed.coverage == 1.0
+    doc = normalize_doc(parsed.document, "图书借阅管理系统")
+    assert text_coverage(text, doc) == (1.0, [])
+    groups = doc["chapters"]["functions"]["groups"]
+    assert [g["name"] for g in groups] == ["图书查询", "借阅", "管理端功能", "项目结构说明"]
+    assert groups[0]["modules"][0]["points"] == ["按书名查询"]
+    assert groups[1]["modules"][0]["points"] == ["在线申请", "显示到期日"]
+    assert [(m["name"], m["points"]) for m in groups[2]["modules"]] == [
+        ("借还登记", ["记录时间 10:30"]), ("入库", ["扫描条码"]),
+    ]
+    assert groups[3]["modules"][0]["points"] == [long_description]
+    word = "\n".join(p.text for p in Document(render_docx(doc)).paragraphs)
+    for content in ("图书查询", "按书名查询", "在线申请", "记录时间 10:30", "扫描条码", long_description):
+        assert word.count(content) == 1
+
+
+def test_numbered_descriptions_survive_function_labels():
+    text = "5.1 图书查询：按书名查询\n5.2 借阅: 在线申请\n5.2.1 续借：延长借期"
+    labels = {1: "functions.group", 2: "functions.group", 3: "functions.module"}
+    doc = build_from_labels("图书借阅管理系统", text, labels)
+    assert text_coverage(text, doc) == (1.0, [])
+    assert [g["name"] for g in doc["chapters"]["functions"]["groups"]] == ["图书查询", "借阅"]
+
+
 def test_import_places_content_in_the_right_chapter():
     doc = text_to_doc("图书借阅管理系统", NINE_CHAPTER_TEXT)
     assert doc is not None

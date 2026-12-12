@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -110,7 +110,8 @@ def test_same_time_backup_and_pre_restore_snapshot(tmp_path, monkeypatch):
         backup_svc.backup_file(manual.name)
 
 
-def test_sync_backup_preserves_manual_files_and_reports_notification_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail_at", ["copy", "replace"])
+def test_sync_backup_preserves_manual_files_and_reports_notification_failure(tmp_path, monkeypatch, fail_at):
     monkeypatch.setattr(backup_svc, "BACKUP_DIR", tmp_path)
     monkeypatch.setattr(backup_svc, "KEEP", 1)
     sync = tmp_path / "sync"
@@ -126,14 +127,23 @@ def test_sync_backup_preserves_manual_files_and_reports_notification_failure(tmp
     (tmp_path / name).write_bytes(b"new")
     (sync / name).write_bytes(b"previous")
 
-    def fail_copy(src, dst):
-        with open(dst, "wb") as f:
-            f.write(b"partial")
+    def interrupt(src, dst):
+        # 只检查同步目录里由被测函数创建的临时文件，不向传入的路径写入。
+        pending, = sync.glob(f".{name}.*.tmp")
+        assert not pending.is_symlink() and pending.is_file()
+        if fail_at == "copy":
+            assert (Path(src), Path(dst)) == (tmp_path / name, pending)
+        else:
+            assert (Path(src), Path(dst)) == (pending, sync / name)
+            assert pending.read_bytes() == b"new"
         raise OSError("disk error")
 
     with monkeypatch.context() as ctx:
-        ctx.setattr(backup_svc.shutil, "copy2", fail_copy)
-        with pytest.raises(OSError):
+        if fail_at == "copy":
+            ctx.setattr(backup_svc.shutil, "copy2", interrupt)
+        else:
+            ctx.setattr(backup_svc.os, "replace", interrupt)
+        with pytest.raises(OSError, match="disk error"):
             backup_svc.sync_backup(None, name)
     assert (sync / name).read_bytes() == b"previous" and old.is_file()
     assert len(list(sync.iterdir())) == 3

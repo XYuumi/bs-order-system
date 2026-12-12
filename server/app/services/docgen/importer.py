@@ -408,6 +408,23 @@ def _default_module(ch: dict) -> dict:
     return _new_module(ch, "功能点" if name == "功能需求" else name)
 
 
+def _inline_function(ch: dict, line: str) -> dict | None:
+    """「5.1 查询：按书名检索」自带正文，不能当作空分组丢掉。只拆第一个冒号。"""
+    number = _SUB_NUM_3.match(line) or _SUB_NUM.match(line)
+    if not number:
+        return None
+    parts = re.split(r"[：:]", line[number.end():], maxsplit=1)
+    if len(parts) != 2 or not all(part.strip() for part in parts):
+        return None
+    name, description = (part.strip() for part in parts)
+    if number.re is _SUB_NUM:
+        ch["functions"]["groups"].append({"name": name, "modules": []})
+        name = "功能说明"
+    module = _new_module(ch, name)
+    module["points"].append(description)
+    return module
+
+
 def _place_table(ch: dict, cur: str | None, rows: list[list[str]], table_name: str | None = None,
                  *, module: dict | None = None, guess: bool = True) -> str | None:
     """表格块归位；返回用掉的数据库表名（没建成数据库表则为 None）。
@@ -519,6 +536,12 @@ def text_to_doc(title: str, text: str) -> dict | None:
 
         # 文档自身标题（首个有效行且含「需求书」）不进正文
         if is_first and "需求书" in stripped and len(stripped) <= 40:
+            i += 1
+            continue
+
+        # 说明可能长于标题的字数限制，先按完整行处理。
+        if cur == "functions" and (inline := _inline_function(ch, stripped)):
+            cur_module = inline
             i += 1
             continue
 
@@ -744,6 +767,9 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
                     cur_role = {"name": "角色", "points": []}
                     ch["roles"]["roles"].append(cur_role)
                 cur_role["points"].append(item)
+        elif label in ("functions.group", "functions.module") and (inline := _inline_function(ch, raw)):
+            cur_module = inline
+            cur_item = "functions.point"
         elif label == "functions.group":
             ch["functions"]["groups"].append({"name": _heading_text(raw), "modules": []})
             cur_module = None
