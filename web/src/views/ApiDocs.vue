@@ -32,7 +32,7 @@
         </div>
         <el-alert
           v-else type="info" show-icon :closable="false"
-          title="代理角色登录本页可查看专属 API Key；以下接口均以代理身份（自己的订单 + 代理价）返回数据。"
+          title="代理和写手登录后可在此查看各自的 API Key。接口按密钥所属账号的权限返回订单和价格。"
         />
 
         <!-- 接口列表 -->
@@ -102,7 +102,7 @@
             <li>所有请求需带请求头 <code>X-API-Key: 你的Key</code>（也支持 <code>Authorization: Bearer 你的Key</code>）。<b>代理与写手角色</b>均可使用。</li>
             <li>基础地址：<code>{{ origin }}/api/v1</code>，所有响应为 JSON（文件下载除外）。</li>
             <li>频率限制：每分钟 120 次，超限返回 <code>429</code>。</li>
-            <li>价格字段统一为 <code>agent_price</code>（代理价），不包含真实价字段。</li>
+            <li>代理可见成交价 <code>owner_price</code>，写手可见写手价 <code>agent_price</code>，管理员可见两者。</li>
             <li><b>代理</b>：只见自己名下的订单，可建单、下载需求书/交付物；<b>写手</b>：可拉取全部订单、回传制作状态、上传演示视频与交付包（<code>POST /orders/{id}/files</code>，multipart 字段 file/category，category 可选 video/package/doc/other；演示视频、程序包每单各一份，重复上传即替换旧文件，传 replace=0 可保留）。</li>
             <li>订单状态值：<code>pending</code> 待开始 / <code>in_progress</code> 制作中 / <code>completed</code> 已完成 / <code>closed</code> 已结单 / <code>after_sale</code> 售后中 / <code>cancelled</code> 已取消。</li>
             <li>项目类型（project_type）：<code>program</code> 纯程序设计 / <code>thesis</code> 纯论文 / <code>thesis_program</code> 论文+设计；旧参数 category（code/design/thesis）仍兼容并自动映射。管理员可为代理账号勾选 API 可拉取的项目类型，未勾选类型的订单将不可见（写手不受此限制）。</li>
@@ -229,7 +229,7 @@ function sendToTester(ep) {
 
 const endpoints = computed(() => [
   {
-    method: 'GET', path: '/api/v1/qualities', desc: '品质列表（含代理价）',
+    method: 'GET', path: '/api/v1/qualities', desc: '品质列表及当前角色可见的价格',
     example: `curl "${origin.value}/api/v1/qualities" -H "X-API-Key: $你的KEY"`,
   },
   {
@@ -242,10 +242,11 @@ const endpoints = computed(() => [
     example: `curl "${origin.value}/api/v1/orders?status=in_progress&page=1" -H "X-API-Key: $你的KEY"`,
   },
   {
-    method: 'POST', path: '/api/v1/orders', desc: '创建订单（返回单号与代理价）',
+    method: 'POST', path: '/api/v1/orders', desc: '创建订单（代理或管理员）',
     params: [
       { name: 'title', in: 'body', required: true, desc: '论文题目，2~255 字' },
       { name: 'quality_code', in: 'body', required: true, desc: '品质：white / green / blue / purple / orange / red' },
+      { name: 'price', in: 'body', required: false, desc: '代理自填成交价，大于 0 且不超过 1,000,000 元，留空按品质计价' },
       { name: 'deadline', in: 'body', required: false, desc: '交付期限，格式 YYYY-MM-DD' },
       { name: 'tech_stack', in: 'body', required: false, desc: '技术栈偏好，如 SpringBoot+Vue3' },
       { name: 'remark', in: 'body', required: false, desc: '备注' },

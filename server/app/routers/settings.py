@@ -78,7 +78,7 @@ def _validate_quality_price(db: Session, quality: Quality) -> None:
         raise HTTPException(status_code=400, detail=f"{quality.name}品质的计算价格超出订单金额上限，请调低基础价或倍率")
     if owner < writer:
         raise HTTPException(status_code=400, detail=(
-            f"{quality.name}品质的成交价（¥{owner}）不能低于代理价（写手价 ¥{writer}），请调整价格或倍率"
+            f"{quality.name}品质的成交价（¥{owner}）不能低于写手价（¥{writer}），请调整价格或倍率"
         ))
 
 

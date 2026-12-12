@@ -114,6 +114,78 @@ def test_scan_finds_all_nine_chapters():
     assert is_nine_chapter_text(NINE_CHAPTER_TEXT)
 
 
+def test_user_analysis_heading_in_upload_and_rule_parser(admin_client, order_factory):
+    from app.services.docgen.parse import parse_source_text
+
+    text = re.sub(r"^([一二三四五六七八九])、", r"第\1章 ", NINE_CHAPTER_TEXT, flags=re.M)
+    text = text.replace("第三章 角色定义\n读者", "第三章 用户分析\n读者：借书")
+    parsed = parse_source_text("图书借阅管理系统", text)
+    assert parsed.parser == "rules"
+    assert parsed.coverage == 1.0
+    order = order_factory("用户分析测试")
+    upload = admin_client.post(
+        f"/api/orders/{order['id']}/requirement/upload",
+        files={"file": ("roles.txt", text.encode(), "text/plain")},
+    )
+    assert upload.status_code == 200, upload.text
+    for doc in (parsed.document, upload.json()["document"]):
+        ch = doc["chapters"]
+        assert len(ch["scope"]["items"]) == 2
+        assert [role["name"] for role in ch["roles"]["roles"]] == ["读者", "图书管理员"]
+        assert ch["roles"]["roles"][0]["points"][0] == "借书"
+        assert len(ch["scenarios"]["items"]) == 3
+
+
+def test_role_heading_alias_does_not_swallow_feature_titles():
+    mixed = NINE_CHAPTER_TEXT.replace("三、角色定义", "第三章 用户分析")
+    assert [key for _, key in scan_chapters(mixed.splitlines()).headings] == CHAPTER_ORDER
+    for label in ("用户分析功能", "用户需求分析"):
+        lines = ["## 第一章 项目目标", "## 第二章 用户分析", "管理员：管理用户", "## 第三章 " + label]
+        assert [key for _, key in scan_chapters(lines).headings] == ["goal", "roles", "functions"]
+
+
+def test_numbered_function_descriptions_survive_import_and_word_export():
+    from docx import Document
+    from app.services.docgen import render_docx
+    from app.services.docgen.parse import parse_source_text
+
+    long_description = "模块设计参考：" + LONG_DESC
+    functions = (
+        "5.1 图书查询：按书名查询\n"
+        "5.2 借阅: 在线申请\n"
+        "1. 显示到期日\n"
+        "5.3 管理端功能：\n"
+        "5.3.1 借还登记：记录时间 10:30\n"
+        "5.3.2 入库\n"
+        "1. 扫描条码\n"
+        f"5.4 项目结构说明：{long_description}\n"
+    )
+    text = re.sub(r"(?s)(?<=五、功能需求\n).*?(?=六、业务规则)", functions, NINE_CHAPTER_TEXT)
+    parsed = parse_source_text("图书借阅管理系统", text)
+    assert parsed.parser == "rules" and parsed.coverage == 1.0
+    doc = normalize_doc(parsed.document, "图书借阅管理系统")
+    assert text_coverage(text, doc) == (1.0, [])
+    groups = doc["chapters"]["functions"]["groups"]
+    assert [g["name"] for g in groups] == ["图书查询", "借阅", "管理端功能", "项目结构说明"]
+    assert groups[0]["modules"][0]["points"] == ["按书名查询"]
+    assert groups[1]["modules"][0]["points"] == ["在线申请", "显示到期日"]
+    assert [(m["name"], m["points"]) for m in groups[2]["modules"]] == [
+        ("借还登记", ["记录时间 10:30"]), ("入库", ["扫描条码"]),
+    ]
+    assert groups[3]["modules"][0]["points"] == [long_description]
+    word = "\n".join(p.text for p in Document(render_docx(doc)).paragraphs)
+    for content in ("图书查询", "按书名查询", "在线申请", "记录时间 10:30", "扫描条码", long_description):
+        assert word.count(content) == 1
+
+
+def test_numbered_descriptions_survive_function_labels():
+    text = "5.1 图书查询：按书名查询\n5.2 借阅: 在线申请\n5.2.1 续借：延长借期"
+    labels = {1: "functions.group", 2: "functions.group", 3: "functions.module"}
+    doc = build_from_labels("图书借阅管理系统", text, labels)
+    assert text_coverage(text, doc) == (1.0, [])
+    assert [g["name"] for g in doc["chapters"]["functions"]["groups"]] == ["图书查询", "借阅"]
+
+
 def test_import_places_content_in_the_right_chapter():
     doc = text_to_doc("图书借阅管理系统", NINE_CHAPTER_TEXT)
     assert doc is not None

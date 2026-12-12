@@ -131,7 +131,7 @@
                 <span class="sg-icon"><Icon icon="ri:file-text-line" /></span>
                 <div class="sg-meta">
                   <div class="sg-name">客户报价单</div>
-                  <div class="text-2 sg-desc">各品质统一报价，仅代理价</div>
+                  <div class="text-2 sg-desc">按品质展示客户报价</div>
                 </div>
               </div>
               <div v-if="quoteUrl" class="sg-link mono">{{ quoteUrl }}</div>
@@ -287,9 +287,9 @@ const quoteUrl = computed(() => (quoteToken.value ? `${window.location.origin}/q
 const lastLogin = computed(() =>
   auth.user?.last_login_at ? String(auth.user.last_login_at).replace('T', ' ').slice(0, 16) : '本次会话首次登录')
 const permText = computed(() => ({
-  admin: '全部数据与真实价',
-  staff: '全部订单，无价格数据',
-  agent: '自己名下的订单',
+  admin: '全部订单、成交价与写手价',
+  staff: '全部订单及写手价',
+  agent: '本人订单及成交价',
 }[auth.user?.role] || '-'))
 
 async function copyLink(url, name, key) {

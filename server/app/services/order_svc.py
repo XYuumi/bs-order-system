@@ -284,14 +284,14 @@ def create_order(
     owner_price, agent_price, multiplier = compute_prices(db, quality)
     if owner_price_override is not None:
         owner_price = money(owner_price_override)
-        # 创建/Excel 导入必须与更新路径同口径：真实价为正且不得低于代理价，避免负毛利。
+        # 创建/Excel 导入与更新路径同口径，成交价为正且不得低于写手价。
         # 例外：代理（销售/同行）自填成交价不受写手价下限约束——亏单与否由管理员自行权衡。
         if owner_price <= 0:
             raise ValueError("成交价必须大于 0")
         if owner_price < agent_price and not (
             creator.role == "agent" and agent_user and agent_user.id == creator.id
         ):
-            raise ValueError(f"真实价不能低于代理价（¥{agent_price}）")
+            raise ValueError(f"成交价不能低于写手价（¥{agent_price}）")
 
     # MySQL 的取号计数器独立提交，避免非法报价也消耗编号。
     custom_no = (order_no or "").strip()

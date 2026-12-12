@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -188,7 +188,7 @@ app.include_router(api_v1.router)
 app.include_router(ai_ops.router)
 
 
-APP_VERSION = "1.25.2"
+APP_VERSION = "1.25.3"
 
 
 @app.get("/api/health")
@@ -199,39 +199,36 @@ def health():
 
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
-    """保留业务 404 的 detail；只有真正未匹配的前端路由才落 SPA。"""
+    """保留业务错误。静态文件的 404 也应返回 JSON，不能作为页面再次路由。"""
     detail = exc.detail if isinstance(exc.detail, str) and exc.detail else "请求失败"
-    if exc.status_code == 404 and not request.url.path.startswith("/api"):
-        if detail == "Not Found":
-            return await spa_fallback(request)
-    return JSONResponse({"detail": detail}, status_code=exc.status_code)
+    return JSONResponse({"detail": detail}, status_code=exc.status_code, headers=exc.headers)
 
 
 # ---- 生产模式：托管前端构建产物（web/dist），单端口运行 ----
 
 WEB_DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
-
-if WEB_DIST.is_dir():
-    app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
-
-    async def spa_fallback(request: Request):
-        candidate = (WEB_DIST / request.url.path.lstrip("/")).resolve()
-        if candidate.is_file() and candidate.is_relative_to(WEB_DIST.resolve()):
-            return FileResponse(candidate)
-        # 入口 HTML 不缓存（带 ETag 协商）：前端产物就地升级后浏览器普通刷新即可拿到新版本
-        return FileResponse(WEB_DIST / "index.html", headers={"Cache-Control": "no-cache"})
-
-    @app.get("/{full_path:path}")
-    async def spa_root(full_path: str, request: Request):
-        # API 路径绝不能被 SPA 兜底成 200 HTML，否则客户端会把 HTML 当 JSON 解析。
-        if full_path == "api" or full_path.startswith("api/"):
-            return JSONResponse({"detail": "接口不存在"}, status_code=404)
-        if full_path.startswith("assets/"):
-            return JSONResponse({"detail": "静态资源不存在"}, status_code=404)
-        return await spa_fallback(request)
-else:
-    async def spa_fallback(request: Request):
-        return JSONResponse({"detail": "前端未构建（web/dist 不存在）"}, status_code=404)
+web_files = StaticFiles(directory=WEB_DIST, check_dir=False)
 
 
-# 启动/关闭逻辑见文件顶部的 lifespan。
+@app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+async def spa_root(full_path: str, request: Request):
+    path = full_path.strip("/")
+    prefix, _, tail = path.partition("/")
+    if prefix == "api":
+        return JSONResponse({"detail": "接口不存在"}, status_code=404)
+    if "\\" in path or ":" in path or any(part.startswith(".") for part in path.split("/")):
+        return JSONResponse({"detail": "静态资源不存在"}, status_code=404)
+
+    # 交付令牌中有点号。交付页和普通前端路由共享入口，资源请求只能读取实际文件。
+    delivery_page = prefix == "deliver" and "/" not in tail
+    asset = prefix == "assets" or (bool(Path(path).suffix) and not delivery_page and path != "index.html")
+    try:
+        response = await web_files.get_response(path if asset else "index.html", request.scope)
+    except StarletteHTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        detail = "静态资源不存在" if asset else "前端未构建（缺少 index.html）"
+        return JSONResponse({"detail": detail}, status_code=404)
+    if not asset:
+        response.headers["Cache-Control"] = "no-cache"
+    return response

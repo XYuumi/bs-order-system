@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, time, timedelta
+from datetime import date
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import and_
@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..deps import require_staff
 from ..models import OperationLog, User
+from .filters import filter_created_at
 
 router = APIRouter(prefix="/api/logs", tags=["logs"])
 
@@ -27,7 +28,7 @@ def list_logs(
     user: User = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
-    q = db.query(OperationLog)
+    q = filter_created_at(db.query(OperationLog), OperationLog.created_at, date_from, date_to)
     conds = []
     if username:
         conds.append(OperationLog.username.like(f"%{username}%"))
@@ -37,10 +38,6 @@ def list_logs(
         conds.append(OperationLog.entity_id == entity_id)
     if entity_type:
         conds.append(OperationLog.entity_type == entity_type)
-    if date_from:
-        conds.append(OperationLog.created_at >= datetime.combine(date_from, time.min))
-    if date_to:
-        conds.append(OperationLog.created_at < datetime.combine(date_to + timedelta(days=1), time.min))
     if conds:
         q = q.filter(and_(*conds))
 

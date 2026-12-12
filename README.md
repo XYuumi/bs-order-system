@@ -8,7 +8,7 @@
 
 订单全生命周期 · 需求书智能生成 · 交付物管理 · 双价格体系 · 数据看板 · AI 参谋 · 代理开放 API
 
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/version-1.25.2-brightgreen.svg)](CHANGELOG.md) ![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg) ![Element Plus](https://img.shields.io/badge/Element%20Plus-2-409eff.svg) ![FastAPI](https://img.shields.io/badge/FastAPI-Python-009688.svg) ![MySQL 8](https://img.shields.io/badge/MySQL-8.0-4479a1.svg)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/version-1.25.3-brightgreen.svg)](CHANGELOG.md) ![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg) ![Element Plus](https://img.shields.io/badge/Element%20Plus-2-409eff.svg) ![FastAPI](https://img.shields.io/badge/FastAPI-Python-009688.svg) ![MySQL 8](https://img.shields.io/badge/MySQL-8.0-4479a1.svg)
 
 [功能特性](#功能特性) · [界面预览](#界面预览) · [快速开始](#快速开始) · [角色与权限](#角色与权限) · [文档](#更多文档) · [许可证](#许可证)
 
@@ -97,7 +97,7 @@
 
 **价格体系**：价格 = 基础价 × 品质倍率，下单时快照到订单上。品质倍率默认 白 ×1、绿 ×2、蓝 ×3、紫 ×4、橙 ×5、红 ×6；成交基础价与写手基础价默认分别为 300 与 50，均可在「系统设置 → 价格与品质」中调整。
 
-> 成交价在界面上也称「真实价」，对应字段 `owner_price`；写手价对应 `agent_price`（旧称「代理价」）。
+> 成交价对应 `owner_price`，写手价对应 `agent_price`。Excel 导入兼容旧模板的「真实价」列，写手价由系统按品质计算。
 
 ## 技术栈
 

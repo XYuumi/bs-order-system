@@ -118,7 +118,7 @@ def test_create_order_rejects_invalid_owner_price(admin_client, order_factory):
     assert negative.status_code == 400, negative.text
     below_agent = create(10)
     assert below_agent.status_code == 400, below_agent.text
-    assert "代理价" in below_agent.json()["detail"]
+    assert "成交价不能低于写手价" in below_agent.json()["detail"]
 
     ok = create(300)
     assert ok.status_code == 200, ok.text

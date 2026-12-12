@@ -4,7 +4,7 @@ import json
 from zipfile import BadZipFile
 
 from pydantic import BaseModel, Field
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -56,6 +56,7 @@ from ..services.order_svc import (
     trash_query,
 )
 from ..services.pricing import compute_prices, get_quality_by_code, money
+from .filters import filter_created_at
 from urllib.parse import quote
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -178,10 +179,7 @@ def list_orders(
     if keyword:
         kw = f"%{keyword.strip()}%"
         q = q.filter(or_(Order.title.like(kw), Order.id.like(kw)))
-    if date_from:
-        q = q.filter(Order.created_at >= datetime.combine(date_from, time.min))
-    if date_to:
-        q = q.filter(Order.created_at < datetime.combine(date_to + timedelta(days=1), time.min))
+    q = filter_created_at(q, Order.created_at, date_from, date_to)
 
     total = q.count()
     items = (
@@ -418,7 +416,7 @@ def export_orders_csv(
     user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """订单列表导出 CSV（Excel 可直接打开）。含真实价，仅管理员。"""
+    """订单列表导出 CSV（Excel 可直接打开）。含成交价和写手价，仅管理员。"""
     import csv
     import io
 
@@ -434,10 +432,7 @@ def export_orders_csv(
     if keyword:
         kw = f"%{keyword.strip()}%"
         q = q.filter(or_(Order.title.like(kw), Order.id.like(kw)))
-    if date_from:
-        q = q.filter(Order.created_at >= datetime.combine(date_from, time.min))
-    if date_to:
-        q = q.filter(Order.created_at < datetime.combine(date_to + timedelta(days=1), time.min))
+    q = filter_created_at(q, Order.created_at, date_from, date_to)
     q = q.order_by(Order.created_at.desc(), Order.id.desc())
 
     STATUS_CN = {"pending": "待开始", "in_progress": "制作中", "completed": "已完成",
@@ -1152,7 +1147,7 @@ def update_order(
             if override < float(agent_price):
                 raise HTTPException(
                     status_code=400,
-                    detail=f"真实价不能低于代理价（当前代理价 {float(agent_price):.2f}），否则毛利为负",
+                    detail=f"成交价不能低于写手价（¥{float(agent_price):.2f}），否则毛利为负",
                 )
             owner_price = override
         before.update({"quality": order.quality.code, "owner_price": float(order.owner_price),
@@ -1170,7 +1165,7 @@ def update_order(
             if override < float(order.agent_price):
                 raise HTTPException(
                     status_code=400,
-                    detail=f"真实价不能低于代理价（当前代理价 {float(order.agent_price):.2f}），否则毛利为负",
+                    detail=f"成交价不能低于写手价（¥{float(order.agent_price):.2f}），否则毛利为负",
                 )
             before["owner_price"] = float(order.owner_price)
             order.owner_price = override

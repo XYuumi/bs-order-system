@@ -512,7 +512,7 @@ def reply(body: dict, request: Request, user: User = Depends(require_staff), db:
 - 可直接发微信，160 字以内，不要标题党；
 - 必须包含一个明确的下一步或时间点；
 - 风险/延期场景不许甩锅，先给方案；
-- 不透露内部成本、真实价、毛利或其他订单信息。
+- 不透露内部成本、成交价、毛利或其他订单信息。
 输出 JSON：{{"message":"消息正文","tips":["沟通要点，最多 3 条"],"suggested_time":"建议发送时间，如 今天 18:00 前"}}"""
     message = ""
     data: dict = {}
