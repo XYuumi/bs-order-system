@@ -188,7 +188,7 @@ app.include_router(api_v1.router)
 app.include_router(ai_ops.router)
 
 
-APP_VERSION = "1.25.3"
+APP_VERSION = "1.25.4"
 
 
 @app.get("/api/health")

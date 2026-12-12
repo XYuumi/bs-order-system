@@ -126,7 +126,7 @@
                   </el-form-item>
                   <div class="connection-state" :class="{ ok: keySet }">
                     <span class="cs-dot" />
-                    {{ keySet ? '密钥已保存，AI 功能可用' : '尚未配置密钥，AI 生成将回退模板' }}
+                    {{ keySet ? '密钥已保存，AI 功能可用' : '尚未配置密钥，可手动选择纯模板生成' }}
                   </div>
                 </section>
 

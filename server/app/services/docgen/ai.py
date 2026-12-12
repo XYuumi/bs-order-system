@@ -6,12 +6,15 @@ import json
 import httpx
 import re
 import time
+from typing import Annotated
+
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from sqlalchemy.orm import Session
 
 from ...config import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL, DEEPSEEK_TIMEOUT
 from ...urlguard import assert_safe_url
 from ..settings_svc import get_setting
-from .template import CHAPTER_ORDER, build_template_doc, normalize_doc
+from .template import CHAPTER_ORDER, build_template_doc, normalize_doc, selection_conflict
 
 SYSTEM_PROMPT = (
     "你是一名资深的计算机专业毕业设计需求分析师，擅长为本科毕设定制开发需求书。"
@@ -39,7 +42,7 @@ SCHEMA_PROMPT = """请为题目「{title}」编写完整的开发需求书，技
       "structure": [{{"dir": "目录名", "desc": "该目录职责说明"}} x 5~8 项，覆盖 backend/frontend 或 src/webapp、sql、docs、部署脚本]
     }},
     "database": {{
-      "intro": "数据库总体约定（MySQL 8.0、InnoDB、utf8mb4、BIGINT 自增主键、审计字段）",
+      "intro": "数据库总体约定（与第八章数据库选型一致，说明版本、主键和审计字段，禁止混用其他数据库的专属语法）",
       "tables": [{{"name": "中文名（英文表名）", "columns": [["字段名", "类型", "说明"] x 6~12 行]}} x 8~10 张表，必须贴合题目业务域命名]
     }}
   }}
@@ -281,6 +284,89 @@ def _loads_repair(text: str):
         return None, "failed"
 
 
+# 生成必须完整。只对模型输出来做强校验，允许用户手工编辑、导入不完整的原文。
+_Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_Lines = Annotated[list[_Text], Field(min_length=1)]
+_Table = Annotated[list[tuple[_Text, _Text, str]], Field(min_length=1)]
+
+
+class _Goal(BaseModel):
+    paragraphs: _Lines
+
+
+class _Items(BaseModel):
+    items: _Lines
+
+
+class _NamedPoints(BaseModel):
+    name: _Text
+    points: _Lines
+
+
+class _Roles(BaseModel):
+    roles: list[_NamedPoints] = Field(min_length=1)
+
+
+class _Module(_NamedPoints):
+    note: str | None = None
+
+
+class _Group(BaseModel):
+    name: _Text
+    modules: list[_Module] = Field(min_length=1)
+
+
+class _Functions(BaseModel):
+    groups: list[_Group] = Field(min_length=1)
+
+
+class _Directory(BaseModel):
+    dir: _Text
+    desc: str
+
+
+class _Tech(BaseModel):
+    intro: _Text
+    stack_table: _Table
+    structure: list[_Directory] = Field(min_length=1)
+
+
+class _DatabaseTable(BaseModel):
+    name: _Text
+    columns: _Table
+
+
+class _Database(BaseModel):
+    intro: _Text
+    tables: list[_DatabaseTable] = Field(min_length=1)
+
+
+class _GeneratedChapters(BaseModel):
+    goal: _Goal
+    scope: _Items
+    roles: _Roles
+    scenarios: _Items
+    functions: _Functions
+    rules: _Items
+    data_scope: _Items
+    tech: _Tech
+    database: _Database
+
+
+def _validated_generation(raw, title: str, tech_stack: str | None) -> dict:
+    try:
+        chapters = _GeneratedChapters.model_validate(raw.get("chapters") if isinstance(raw, dict) else None)
+    except ValidationError as exc:
+        raise AIGenerationError("AI 返回的九章或技术选型不完整，请重试") from exc
+    if selection_conflict(title, tech_stack, chapters.tech.stack_table, chapters.database.intro):
+        raise AIGenerationError("AI 返回的框架或数据库选型与指定要求或章节内容冲突，请核对后重试")
+    # 仅保留经过校验的九章，不允许模型自行指定 raw/imported 模式。
+    document = {"chapters": chapters.model_dump(mode="json", exclude_none=True)}
+    if isinstance(raw.get("title"), str) and raw["title"].strip():
+        document["title"] = raw["title"]
+    return normalize_doc(document, title, tech_stack)
+
+
 def generate_by_ai(db: Session, title: str, tech_stack: str | None, *, order_id: str | None = None,
                    user_id: int | None = None, source_text: str | None = None,
                    notes: str | None = None) -> dict:
@@ -337,6 +423,8 @@ def generate_by_ai(db: Session, title: str, tech_stack: str | None, *, order_id:
     try:
         data = resp.json()
         log_ai_usage(db, "docgen", cfg["model"], data, cost_ms, user_id=user_id, order_id=order_id)
+        if data["choices"][0].get("finish_reason") == "length":
+            raise AIGenerationError("AI 返回内容被截断，请精简要求后重试")
         content = data["choices"][0]["message"]["content"]
         raw, strategy = _loads_repair(content)
         if raw is None:
@@ -354,6 +442,8 @@ def generate_by_ai(db: Session, title: str, tech_stack: str | None, *, order_id:
             if resp2.status_code == 200:
                 data2 = resp2.json()
                 log_ai_usage(db, "docgen_retry", cfg["model"], data2, 0, user_id=user_id, order_id=order_id)
+                if data2["choices"][0].get("finish_reason") == "length":
+                    raise AIGenerationError("AI 返回内容被截断，请精简要求后重试")
                 raw, strategy = _loads_repair(data2["choices"][0]["message"]["content"])
                 if raw is not None:
                     strategy += "+retry"
@@ -363,13 +453,12 @@ def generate_by_ai(db: Session, title: str, tech_stack: str | None, *, order_id:
                 f"疑似超出 max_tokens 截断）")
     except AIGenerationError:
         raise
-    except (KeyError, IndexError, ValueError, TypeError) as exc:
-        raise AIGenerationError(f"DeepSeek 响应解析失败: {exc}") from exc
+    except (KeyError, IndexError, ValueError, TypeError, AttributeError) as exc:
+        raise AIGenerationError("DeepSeek 响应解析失败") from exc
 
-    if not isinstance(raw, dict) or not isinstance(raw.get("chapters"), dict) or not raw["chapters"]:
-        raise AIGenerationError("AI 生成结果缺少有效的需求书章节")
-    # 归一化：缺失章节模板兜底，保证结构完整（截断修复产生的缺章在此补齐）
-    return normalize_doc(raw, title, tech_stack)
+    if strategy.startswith("truncation-repair"):
+        raise AIGenerationError("AI 返回内容不完整，请重试")
+    return _validated_generation(raw, title, tech_stack)
 
 
 REVISE_SYSTEM_PROMPT = (

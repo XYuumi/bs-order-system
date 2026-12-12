@@ -31,9 +31,9 @@ from ..schemas import (
 )
 from ..services import docgen
 from ..services.docgen.ai import AIGenerationError, ai_available, generate_by_ai, revise_by_ai
-from ..services.docgen.extract import MAX_FILE_MB, extract_text, is_our_doc
-from ..services.docgen.importer import is_nine_chapter_text, text_to_doc
-from ..services.docgen.parse import parse_source_text
+from ..services.docgen.extract import MAX_FILE_MB, extract_text
+from ..services.docgen.importer import is_nine_chapter_text
+from ..services.docgen.parse import import_system_document, parse_source_text, parse_upload, system_document
 from ..services.oplog import log_op
 from ..services.settings_svc import get_setting
 from ..services.order_svc import (
@@ -971,6 +971,8 @@ def get_order(
     order = get_order_or_404(db, order_id)
     ensure_access(order, user)
     view = order_view(order, user.role, with_requirement=False)
+    # 代理可看到实际按钮动作，无需下发内部原文或要点。
+    view["requirement_action"] = _requirement_action(order)
     view["allowed_statuses"] = allowed_statuses(order, user)
     view["revert_target"] = revert_target(order, user)
     pending_revert = (
@@ -1386,7 +1388,7 @@ async def read_requirement_file(file: UploadFile) -> tuple[str, str, bool, int]:
         raise HTTPException(status_code=400, detail="未能从文件中提取到文字（可能是扫描件/图片型 PDF，请改传 Word/TXT）")
     if len(text) > SOURCE_REQUIREMENT_MAX_CHARS:
         raise HTTPException(status_code=400, detail=f"文件内容过长（超过 {SOURCE_REQUIREMENT_MAX_CHARS:,} 字符），请精简或拆分后上传")
-    return filename, text, matched, len(data)
+    return filename, text, matched or system_document(text) is not None, len(data)
 
 
 @router.post("/{order_id}/requirement/upload")
@@ -1410,28 +1412,10 @@ async def upload_requirement(
 
     filename, text, _, _ = await read_requirement_file(file)
 
-    # 优先识别本系统九章 JSON → 直接导入
-    document = None
+    result = parse_upload(order.title, text)
+    document = result.document
     source = "manual"
-    note = ""
-    try:
-        parsed = json.loads(text)
-        if is_our_doc(parsed):
-            document = docgen.normalize_doc(parsed, order.title, order.tech_stack)
-            note = "已导入系统格式需求书（九章结构原样保留）"
-    except (ValueError, TypeError):
-        pass
-
-    # 非系统格式：尝试结构化解析
-    if document is None:
-        imported = text_to_doc(order.title, text)
-        if imported is not None:
-            document = imported
-            note = "已将上传文档解析为九章结构（内容未改写，可逐条编辑）"
-        else:
-            document = docgen.build_raw_doc(order.title, text)
-            source = "manual"
-            note = "上传文档按原文展示（未识别出章节结构）"
+    note = result.note
 
     # 快照旧版 → 替换
     if order.requirement:
@@ -1446,7 +1430,7 @@ async def upload_requirement(
            entity_type="order", entity_id=order.id,
            detail={"filename": filename[:100], "mode": document.get("mode", ""), "note": note})
     db.commit()
-    return {"ok": True, "note": note, "document": document}
+    return {"ok": True, "note": note, "document": document, "parser": result.parser}
 
 
 @router.post("/{order_id}/start-production")
@@ -1599,7 +1583,7 @@ async def parse_requirement_file(
     if matched:
         message = "格式与本系统一致，可直接导入为需求书，无需 AI"
     elif nine_chapter:
-        message = "文档已是九章格式，解析原文时直接按九章结构导入，无需 AI"
+        message = "检测到九章结构。参考模式将尝试 AI 改写，解析原文优先使用本地规则"
     elif ai_available(db):
         message = "已提取文字；解析原文时由 AI 辅助整理成九章结构，AI 生成时按此内容转换为本系统格式"
     else:
@@ -1611,6 +1595,7 @@ async def parse_requirement_file(
         "truncated": False,
         "text": text,
         "format_matched": matched or nine_chapter,
+        "is_system_json": matched,
         "ai_ready": ai_available(db),  # 建单页据此提示「解析原文」能否用 AI 辅助归类
         "max_mb": MAX_FILE_MB,
         "message": message,
@@ -1638,6 +1623,19 @@ def get_requirement(
     }
 
 
+def _requirement_action(order: Order) -> str:
+    if system_document(order.source_requirement) is not None:
+        return "import"
+    if order.source_requirement and order.source_apply_mode == "direct":
+        return "parse"
+    return "generate"
+
+
+def _generation_inputs(order: Order) -> tuple:
+    return (order.title, order.tech_stack, order.source_requirement, order.source_apply_mode,
+            order.requirement_notes, order.requirement, order.requirement_updated_at)
+
+
 @router.post("/{order_id}/requirement/generate")
 def generate_requirement(
     order_id: str,
@@ -1646,68 +1644,50 @@ def generate_requirement(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    order = get_order_or_404(db, order_id)
-    # 代理（销售/同行）可为自己的订单生成需求书发给客户；写手/管理员按原权限
-    ensure_access(order, user)
-    rate_limit(request, "ai_docgen", f"{user.id}:{client_ip(request)}", limit=5, window_seconds=60)
     from ..services.ai_quota import ensure_ai_quota
 
-    ensure_ai_quota(db, user.id)
-
-    wants_ai = body.mode in ("ai", "auto")
-    use_ai = wants_ai and ai_available(db)
-    source = "template"
-    document = None
-    note = None
-
-    # 「解析原文」模式：把上传的需求书原文整理成九章结构，文字不改写、不套模板。
-    # 本系统的九章 JSON、本身就是九章格式的 Word / TXT / Markdown 按规则解析；
-    # 格式有出入的由 AI 辅助归类（AI 只判断每一行归哪一章，文字仍取自原文）；
-    # 都解析不了时按原文保存（mode=raw），并在说明里写明原因。
-    parser: str | None = None
-    if wants_ai and order.source_requirement and order.source_apply_mode == "direct":
-        try:
-            parsed = json.loads(order.source_requirement)
-        except (ValueError, TypeError):
-            parsed = None
-        if parsed is not None and is_our_doc(parsed):
-            document = docgen.normalize_doc(parsed, order.title, order.tech_stack)
-            note = "上传的需求书是本系统格式，已按九章结构原样导入（未做修改）"
-        else:
-            result = parse_source_text(
-                order.title, order.source_requirement, db=db, order_id=order.id, user_id=user.id,
-            )
-            document, note, parser = result.document, result.note, result.parser
-        source = "manual"
-
-    # 参考模式（默认）：客户上传的需求书若本就是本系统九章 JSON：直接导入，跳过 AI
-    elif wants_ai and order.source_requirement:
-        try:
-            parsed = json.loads(order.source_requirement)
-        except (ValueError, TypeError):
-            parsed = None
-        if parsed is not None and is_our_doc(parsed):
-            document = docgen.normalize_doc(parsed, order.title, order.tech_stack)
-            source = "manual"
-            note = "原始需求书格式匹配，已直接导入"
-
-    if document is None and use_ai:
+    order = get_order_or_404(db, order_id)
+    ensure_access(order, user)
+    before = _generation_inputs(order)
+    action = "template" if body.mode == "template" else _requirement_action(order)
+    rate_limit(request, "ai_docgen" if action == "generate" else "doc_import",
+               f"{user.id}:{client_ip(request)}", limit=5, window_seconds=60)
+    note = parser = None
+    source = "manual"
+    if action == "import":
+        document = import_system_document(order.title, system_document(order.source_requirement))
+        note = "已直接导入系统九章 JSON，未合并额外要点"
+    elif action == "parse":
+        result = parse_source_text(
+            order.title, order.source_requirement, db=db, order_id=order.id, user_id=user.id,
+        )
+        document, note, parser = result.document, result.note, result.parser
+        if parser == "raw" and order.requirement:
+            raise HTTPException(status_code=409, detail="未能完整解析，已保留现有需求书。请核对原文后重试")
+    elif action == "generate" and ai_available(db):
+        ensure_ai_quota(db, user.id)
         try:
             document = generate_by_ai(
                 db, order.title, order.tech_stack, order_id=order.id, user_id=user.id,
                 source_text=order.source_requirement, notes=order.requirement_notes,
             )
-            source = "ai"
         except AIGenerationError as exc:
-            if body.mode == "ai":
-                raise HTTPException(status_code=502, detail=f"AI 生成失败: {exc}")
-            note = f"AI 生成失败已回退模板: {exc}"
-    if document is None:
+            raise HTTPException(status_code=502, detail=f"AI 生成失败，未改动需求书和技术栈。{exc}") from exc
+        source = "ai"
+    else:
+        # 兼容旧客户端首次自动生成；已有稿件或显式请求 AI 时不允许隐式替换为模板。
+        if action != "template" and (order.requirement or body.mode == "ai"):
+            raise HTTPException(status_code=409, detail="AI 未配置，未改动需求书和技术栈")
+        source = "template"
         document = docgen.build_template_doc(order.title, order.tech_stack)
-        if wants_ai and not use_ai and (order.source_requirement or order.requirement_notes):
-            note = note or "AI 未配置：模板生成未使用原始需求资料"
+        if order.source_requirement or order.requirement_notes:
+            note = "模板生成未使用原始需求资料或补充要点"
 
-    # 技术栈留空且由 AI 生成：从生成结果回写简短技术栈标签，后续列表/筛选可用
+    # 生成期间不持有订单锁。保存前以当前读获取最新值，防止覆盖并发编辑或客户指定选型。
+    order = order_query(db).filter(Order.id == order_id).populate_existing().with_for_update().first()
+    if not order or _generation_inputs(order) != before:
+        raise HTTPException(status_code=409, detail="生成期间订单或需求书已变化，请刷新后重试")
+    ensure_access(order, user)
     if source == "ai" and not (order.tech_stack or "").strip():
         label = docgen.tech_label_from_doc(document)
         if label:

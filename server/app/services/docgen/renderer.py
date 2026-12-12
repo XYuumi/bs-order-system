@@ -19,6 +19,7 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
 from .importer import _split_md_row
+from .template import CHAPTER_HEADINGS, LEGACY_DATABASE_HEADING
 
 BLUE = "4F81BD"
 HEADER_FILL = "D9E2F1"
@@ -321,7 +322,10 @@ def render_docx(doc_data: dict, school: str | None = None) -> io.BytesIO:
 
     # 九、数据库设计
     database = chapters.get("database", {})
-    _heading(doc, database.get("heading", "九、数据库设计（MySQL 8.0）"), 2, 15)
+    heading = database.get("heading")
+    if not heading or heading == LEGACY_DATABASE_HEADING:
+        heading = CHAPTER_HEADINGS["database"]
+    _heading(doc, heading, 2, 15)
     if database.get("intro"):
         _body(doc, database["intro"])
     for i, t in enumerate(database.get("tables", []), start=1):

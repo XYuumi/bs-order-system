@@ -283,6 +283,12 @@ import zhCn from 'element-plus/es/locale/lang/zh-cn'
   transform: translateY(8px)
 }
 
+@media (max-width: 1000px) {
+  body:has(.oc-mobile-bar) .bs-backtop {
+    bottom: calc(88px + env(safe-area-inset-bottom));
+  }
+}
+
 .bs-backtop.show {
   display: flex;
   opacity: 1;

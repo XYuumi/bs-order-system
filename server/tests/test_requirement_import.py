@@ -186,6 +186,39 @@ def test_numbered_descriptions_survive_function_labels():
     assert [g["name"] for g in doc["chapters"]["functions"]["groups"]] == ["图书查询", "借阅"]
 
 
+STANDALONE_FUNCTIONS = "5.1 读者必须免押金\n5.2 管理端功能\n5.2.1 审核\n1. 核对记录\n5.3 提醒\n"
+
+
+def _assert_standalone_functions_kept(text: str, doc: dict) -> None:
+    from docx import Document
+    from app.services.docgen import render_docx
+
+    saved = normalize_doc(doc, "图书借阅管理系统")
+    assert text_coverage(text, saved) == (1.0, [])
+    groups = saved["chapters"]["functions"]["groups"]
+    assert groups[0]["modules"][0]["points"] == ["读者必须免押金"]
+    assert groups[1] == {"name": "管理端功能", "modules": [{"name": "审核", "points": ["核对记录"]}]}
+    assert groups[2]["modules"][0]["points"] == ["提醒"]
+    paragraphs = [p.text for p in Document(render_docx(saved)).paragraphs]
+    for point in ("读者必须免押金", "核对记录", "提醒"):
+        assert paragraphs.count(f"• {point}") == 1
+
+
+def test_rule_import_keeps_numbered_functions_without_children():
+    from app.services.docgen.parse import parse_source_text
+
+    text = re.sub(r"(?s)(?<=五、功能需求\n).*?(?=六、业务规则)", STANDALONE_FUNCTIONS, NINE_CHAPTER_TEXT)
+    result = parse_source_text("图书借阅管理系统", text)
+    assert (result.parser, result.coverage) == ("rules", 1.0)
+    _assert_standalone_functions_kept(text, result.document)
+
+
+def test_ai_import_keeps_numbered_functions_without_children():
+    labels = {1: "functions.group", 2: "functions.group", 3: "functions.module", 4: "functions.point", 5: "functions.group"}
+    doc = build_from_labels("图书借阅管理系统", STANDALONE_FUNCTIONS, labels)
+    _assert_standalone_functions_kept(STANDALONE_FUNCTIONS, doc)
+
+
 def test_import_places_content_in_the_right_chapter():
     doc = text_to_doc("图书借阅管理系统", NINE_CHAPTER_TEXT)
     assert doc is not None
@@ -334,6 +367,29 @@ def test_text_coverage_detects_lost_content():
     assert text_coverage("一句原文", None) == (0.0, ["一句原文"])
 
 
+def test_text_coverage_detects_missing_short_constraints():
+    text = "禁止转借\n禁。\n免票。\n限制：无\n0\n"
+    labels = {1: "rules", 2: "skip", 3: "skip", 4: "rules", 5: "skip"}
+    doc = build_from_labels("图书借阅管理系统", text, labels)
+    items = doc["chapters"]["rules"]["items"]
+    assert items == ["禁止转借", "禁。", "免票。", "限制：无", "0"]
+    assert text_coverage(text, doc) == (1.0, [])
+
+    items[:] = ["禁止转借", "本月免票。", "限制："]
+    ratio, missing = text_coverage(text, doc)
+    assert ratio < 1.0 and missing == ["禁。", "免票。", "限制：无", "0"]
+
+
+def test_text_coverage_detects_missing_short_table_cells():
+    text = "| 条件 | 额度 |\n| --- | --- |\n| 新用户 | 0 |\n| 其他用户 | 100 |\n"
+    doc = build_from_labels("图书借阅管理系统", text, {1: "table.items"})
+    assert text_coverage(text, doc) == (1.0, [])
+
+    doc["chapters"]["data_scope"]["items"][0] = "新用户"
+    ratio, missing = text_coverage(text, doc)
+    assert ratio < 1.0 and missing == ["表格单元格：0"]
+
+
 # ---------------------------------------------------------------------------
 # AI 辅助归类：格式有出入的原文，按标签搬运
 # ---------------------------------------------------------------------------
@@ -443,6 +499,15 @@ def test_build_from_labels_drops_ai_marked_headings():
     assert text_coverage(tech_text, doc, skip_lines=skipped) == (1.0, [])
 
 
+def test_build_from_labels_keeps_numbered_content_mislabeled_as_headings():
+    text = "前台服务\n5.1 读者必须免押金\n1. 免票\n"
+    labels = {1: "functions.group", 2: "heading", 3: "heading"}
+    doc = build_from_labels("图书借阅管理系统", text, labels)
+    assert not ai_skipped_lines(text.splitlines(), labels)
+    assert doc["chapters"]["functions"]["groups"][0]["modules"][0]["points"] == ["5.1 读者必须免押金", "免票"]
+    assert text_coverage(text, doc) == (1.0, [])
+
+
 def test_build_from_labels_tables_and_noise():
     """页码、目录这类噪音行才允许 skip；角色表、数据库表各归各位，表名取自表标题行。"""
     text = (
@@ -469,6 +534,7 @@ def test_build_from_labels_tables_and_noise():
 
 def test_parse_rules_first_then_ai_then_raw(monkeypatch):
     """「解析原文」的顺序：规则 → AI 归类 → 原文直用。"""
+    from app.services import ai_quota
     from app.services.docgen import ai as ai_module
     from app.services.docgen import parse
 
@@ -480,6 +546,7 @@ def test_parse_rules_first_then_ai_then_raw(monkeypatch):
 
     monkeypatch.setattr(ai_module, "ai_available", lambda db: True)
     monkeypatch.setattr(ai_module, "classify_lines_by_ai", fake_classify)
+    monkeypatch.setattr(ai_quota, "ensure_ai_quota", lambda db, user_id: None)
 
     # 1) 标准九章文档：规则解析，不调 AI
     result = parse.parse_source_text("图书借阅管理系统", NINE_CHAPTER_TEXT, db=object())
@@ -511,7 +578,7 @@ def test_parse_without_ai_keeps_raw_text(monkeypatch):
     # 没传 db：不使用 AI
     result = parse.parse_source_text("高校社团活动管理系统", LOOSE_TEXT)
     assert result.parser == "raw" and result.document["raw_text"] == LOOSE_TEXT
-    assert "无法解析成九章" in result.note and "未配置 AI" in result.note
+    assert "无法解析成九章" in result.note and "仅使用本地规则" in result.note
     # 传了 db 但 AI 没配置：同上
     monkeypatch.setattr(ai_module, "ai_available", lambda db: False)
     result = parse.parse_source_text("高校社团活动管理系统", LOOSE_TEXT, db=object())
@@ -528,7 +595,12 @@ def test_parse_rejects_low_coverage(monkeypatch):
     monkeypatch.setattr(importer, "text_coverage", lambda text, doc, **kwargs: (0.5, ["丢了一行"]))
     result = parse.parse_source_text("高校社团活动管理系统", LOOSE_TEXT, db=object())
     assert result.parser == "raw" and result.document["raw_text"] == LOOSE_TEXT
-    assert "保留率只有 50%" in result.note
+    assert "保留率为 50.00%" in result.note
     # 规则解析保留率不够时同样不采用（转而尝试 AI）
     result = parse.parse_source_text("图书借阅管理系统", NINE_CHAPTER_TEXT, db=object())
     assert result.parser == "raw"
+
+    # 即使整体保留比例接近 100%，短约束缺失也会回退到原文。
+    monkeypatch.setattr(importer, "text_coverage", lambda text, doc, **kwargs: (0.999, ["禁"]))
+    result = parse.parse_source_text("图书借阅管理系统", NINE_CHAPTER_TEXT, db=object())
+    assert result.parser == "raw" and result.document["raw_text"] == NINE_CHAPTER_TEXT
