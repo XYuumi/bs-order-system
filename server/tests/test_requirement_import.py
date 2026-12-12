@@ -201,7 +201,7 @@ def _assert_standalone_functions_kept(text: str, doc: dict) -> None:
     assert groups[2]["modules"][0]["points"] == ["提醒"]
     paragraphs = [p.text for p in Document(render_docx(saved)).paragraphs]
     for point in ("读者必须免押金", "核对记录", "提醒"):
-        assert paragraphs.count(f"• {point}") == 1
+        assert paragraphs.count(f"1. {point}") == 1
 
 
 def test_rule_import_keeps_numbered_functions_without_children():

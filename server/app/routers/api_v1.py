@@ -16,6 +16,7 @@ from ..deps import api_key_user
 from ..models import Order, OrderFile, Quality, User
 from ..ratelimit import rate_limit
 from ..services import docgen
+from ..services.docgen.source_tech import source_technology
 from ..services.files_svc import download_response, remove_stored_files, save_upload
 from ..services.oplog import log_op
 from ..services.order_svc import (
@@ -73,7 +74,7 @@ def _own_order(db: Session, user: User, order_id: str, *, for_update: bool = Fal
     if user.role == "agent":
         q = q.filter(Order.agent_user_id == user.id)
     if for_update:
-        q = q.with_for_update()
+        q = q.populate_existing().with_for_update()
     order = q.first()
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
@@ -337,18 +338,20 @@ async def api_upload_requirement(
     """
     from datetime import datetime
 
-    from .orders import read_requirement_file, snapshot_requirement
+    from .orders import finish_import_tech, read_requirement_file, snapshot_requirement
     from ..services.docgen.parse import parse_upload
 
     _limit(request, user)
-    order = _own_order(db, user, order_id)
+    _own_order(db, user, order_id)
 
     filename, text, _, _ = await read_requirement_file(file)
+    technology = source_technology(text)
+    order = _own_order(db, user, order_id, for_update=True)
 
     result = parse_upload(order.title, text)
     document = result.document
     source = "manual"
-    note = result.note
+    note, warning = finish_import_tech(order, document, technology, result.note, result.parser)
 
     if order.requirement:
         snapshot_requirement(db, order, user, remark="API 上传替换前快照")
@@ -366,6 +369,7 @@ async def api_upload_requirement(
         "ok": True,
         "note": note,
         "parser": result.parser,
+        **({"tech_stack_warning": warning} if warning else {}),
         "mode": document.get("mode", ""),
         "requirement": document,
         "hint": "整体替换完成；修改前内容已存入历史版本，可用 PATCH /requirement 做后续小改",

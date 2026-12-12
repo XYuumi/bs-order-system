@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import re
+import unicodedata
 
 from docx import Document
 from docx.enum.table import WD_ALIGN_VERTICAL
@@ -68,20 +69,21 @@ def _body(doc: Document, text: str, *, indent_cm: float = 0.0, hanging: bool = F
     return p
 
 
-def _bullet(doc: Document, text: str):
+def _bullet(doc: Document, text: str, *, marker: str = "•"):
     p = doc.add_paragraph()
     pf = p.paragraph_format
     pf.line_spacing = 1.15
     pf.space_after = Pt(6)
     pf.left_indent = Cm(0.85)
     pf.first_line_indent = Cm(-0.55)
-    run = p.add_run("• " + text)
+    run = p.add_run(f"{marker} {text}")
     _apply_font(run, 12)
     return p
 
 
-def _numbered(doc: Document, no: int, text: str):
-    _bullet(doc, f"{no}. {text}")
+def _points(doc: Document, points: list[str], *, numbered: bool = True) -> None:
+    for i, point in enumerate(points, start=1):
+        _bullet(doc, point, marker=f"{i}." if numbered else "•")
 
 
 def _shade(cell, fill: str):
@@ -98,7 +100,10 @@ def _table(doc: Document, headers: list[str], rows: list[list[str]], widths_cm: 
     if ncols > len(headers):
         # 导入的表格有时有第四列（如约束、默认值），导出时也保留其内容。
         headers = headers + [""] * (ncols - len(headers))
-        widths_cm = [sum(widths_cm) / ncols] * ncols
+    if not headers:
+        return None
+    if len(headers) != len(widths_cm):
+        widths_cm = [sum(widths_cm) / len(headers)] * len(headers)
     table = doc.add_table(rows=1, cols=len(headers))
     table.style = "Table Grid"
     table.autofit = False
@@ -233,8 +238,12 @@ def render_docx(doc_data: dict, school: str | None = None) -> io.BytesIO:
     title_p = doc.add_heading("", level=0)
     title_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     title_p.paragraph_format.space_after = Pt(12)
-    run = title_p.add_run(str(doc_data.get("title", "需求书")))
-    _apply_font(run, 22, east=HEI, bold=True)
+    title = str(doc_data.get("title") or "需求书")
+    # 封面题目略超一行时缩小字号，避免「需求书」几个字单独掉到下一行。
+    units = sum(1 if unicodedata.east_asian_width(c) in "WFA" else 0.6 for c in title)
+    usable_pt = (section.page_width - section.left_margin - section.right_margin) / Pt(1)
+    title_size = max(15, min(22, int(usable_pt * 0.94 / max(1, units))))
+    _apply_font(title_p.add_run(title), title_size, east=HEI, bold=True)
 
     # 原文直用：逐行渲染上传的原文，仅对标题行套样式，内容不做修改
     if doc_data.get("mode") == "raw":
@@ -262,25 +271,26 @@ def render_docx(doc_data: dict, school: str | None = None) -> io.BytesIO:
     roles = chapters.get("roles", {})
     _heading(doc, roles.get("heading", "三、角色定义"), 2, 15)
     for i, role in enumerate(roles.get("roles", []), start=1):
-        _heading(doc, f"3.{i} {role.get('name', '')}", 3, 12)
-        for pt in role.get("points", []):
-            _bullet(doc, pt)
+        name = role.get("name", "")
+        _heading(doc, name if roles.get("plain_headings") else f"3.{i} {name}", 3, 12)
+        _points(doc, role.get("points", []), numbered=roles.get("numbered", False))
 
     # 四、核心业务场景
     scenarios = chapters.get("scenarios", {})
     _heading(doc, scenarios.get("heading", "四、核心业务场景"), 2, 15)
-    for i, item in enumerate(scenarios.get("items", []), start=1):
-        _numbered(doc, i, item)
+    _points(doc, scenarios.get("items", []))
 
     # 五、功能需求
     functions = chapters.get("functions", {})
     _heading(doc, functions.get("heading", "五、功能需求"), 2, 15)
     for gi, group in enumerate(functions.get("groups", []), start=1):
         _heading(doc, f"5.{gi} {group.get('name', '')}", 3, 12)
-        for mi, module in enumerate(group.get("modules", []), start=1):
-            _heading(doc, f"5.{gi}.{mi} {module.get('name', '')}", 4, 11)
-            for pt in module.get("points", []):
-                _bullet(doc, pt)
+        mi = 0
+        for module in group.get("modules", []):
+            if not module.get("inline"):
+                mi += 1
+                _heading(doc, f"5.{gi}.{mi} {module.get('name', '')}", 4, 11)
+            _points(doc, module.get("points", []), numbered=functions.get("numbered", False))
             note = module.get("note")
             if note:
                 p = _body(doc, "说明：" + note)
@@ -289,48 +299,65 @@ def render_docx(doc_data: dict, school: str | None = None) -> io.BytesIO:
     # 六、业务规则
     rules = chapters.get("rules", {})
     _heading(doc, rules.get("heading", "六、业务规则"), 2, 15)
-    for i, item in enumerate(rules.get("items", []), start=1):
-        _numbered(doc, i, item)
+    _points(doc, rules.get("items", []))
 
     # 七、数据范围
     data_scope = chapters.get("data_scope", {})
     _heading(doc, data_scope.get("heading", "七、数据范围"), 2, 15)
-    for item in data_scope.get("items", []):
-        _body(doc, item)
+    items = data_scope.get("items", [])
+    if data_scope.get("numbered"):
+        _points(doc, items, numbered=True)
+    else:
+        for item in items:
+            _body(doc, item)
 
     # 八、技术架构
     tech = chapters.get("tech", {})
     _heading(doc, tech.get("heading", "八、技术架构"), 2, 15)
     if tech.get("intro"):
         _body(doc, tech["intro"])
-    _heading(doc, "8.1 技术选型", 3, 12)
-    _table(doc, ["层级", "技术选型", "版本说明"], tech.get("stack_table", []), [3.2, 5.6, 5.7])
+    _heading(doc, tech.get("stack_heading") or "8.1 技术选型", 3, 12)
+    stack_headers = tech.get("stack_headers") or ["层级", "技术选型", "版本说明"]
+    _table(doc, stack_headers, tech.get("stack_table", []), [3.2, 5.6, 5.7])
     _heading(doc, "8.2 项目结构", 3, 12)
-    for s in tech.get("structure", []):
+    numbered_dirs = tech.get("numbered")
+    for i, s in enumerate(tech.get("structure", []), start=1):
         p = doc.add_paragraph()
         pf = p.paragraph_format
         pf.line_spacing = 1.15
         pf.space_after = Pt(6)
+        if numbered_dirs:
+            _apply_font(p.add_run(f"{i}. "), 10.5)
         run = p.add_run(f"{s.get('dir', '')}")
         _apply_font(run, 10.5, mono=True)
-        run2 = p.add_run(f"  {s.get('desc', '')}")
+        separator = "：" if numbered_dirs else "  "
+        run2 = p.add_run(f"{separator}{s.get('desc', '')}")
         _apply_font(run2, 10.5)
         # 长路径允许任意位置断行（Word 默认只在空格处断）
         for r in (run, run2):
             r.font.element.rPr.append(OxmlElement("w:wordWrap"))
             r.font.element.rPr[-1].set(qn("w:val"), "0")
+    for block in tech.get("extra_blocks", []):
+        if block.get("label"):
+            _heading(doc, block["label"], 3, 12)
+        elif block.get("headers") or block.get("rows"):
+            _table(doc, block.get("headers", []), block.get("rows", []), [14.5])
+        elif block.get("text"):
+            _body(doc, block["text"])
 
     # 九、数据库设计
     database = chapters.get("database", {})
     heading = database.get("heading")
     if not heading or heading == LEGACY_DATABASE_HEADING:
         heading = CHAPTER_HEADINGS["database"]
-    _heading(doc, heading, 2, 15)
-    if database.get("intro"):
-        _body(doc, database["intro"])
+    _heading(doc, database.get("source_heading") or heading, 2, 15)
+    for line in (database.get("intro") or "").splitlines():
+        _body(doc, line)
     for i, t in enumerate(database.get("tables", []), start=1):
         _heading(doc, f"9.{i} {t.get('name', '')}", 3, 12)
         _table(doc, ["字段名", "类型", "说明"], t.get("columns", []), [4.2, 3.6, 6.7])
+        for note in t.get("notes", []):
+            _body(doc, note)
 
     buf = io.BytesIO()
     doc.save(buf)

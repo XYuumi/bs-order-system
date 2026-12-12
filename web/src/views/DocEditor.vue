@@ -85,15 +85,19 @@
 
           <section :id="ch.roles.heading" data-key="roles" class="page-card chapter-card">
             <h3>{{ ch.roles.heading }}</h3>
+            <div class="chapter-options">
+              <el-checkbox v-model="ch.roles.plain_headings">角色标题仅显示名称</el-checkbox>
+              <el-checkbox v-model="ch.roles.numbered">职责要点按数字编号</el-checkbox>
+            </div>
             <div v-for="(role, ri) in ch.roles.roles" :key="ri" class="block-card">
               <div class="block-head">
                 <el-input v-model="role.name" class="name-input" placeholder="角色名（如：普通用户）" />
-                <span class="block-no text-3">3.{{ ri + 1 }}</span>
+                <span v-if="!ch.roles.plain_headings" class="block-no text-3">3.{{ ri + 1 }}</span>
                 <el-button text type="danger" @click="ch.roles.roles.splice(ri, 1)">
                   <Icon icon="ri:delete-bin-line" />
                 </el-button>
               </div>
-              <ItemsEditor v-model="role.points" add-text="添加职责要点" />
+              <ItemsEditor v-model="role.points" :class="{ 'numbered-items': ch.roles.numbered }" add-text="添加职责要点" />
             </div>
             <el-button plain class="block-btn" @click="ch.roles.roles.push({ name: '', points: [''] })">
               <Icon icon="ri:add-line" /> 添加角色
@@ -108,6 +112,9 @@
 
           <section :id="ch.functions.heading" data-key="functions" class="page-card chapter-card">
             <h3>{{ ch.functions.heading }}</h3>
+            <div class="chapter-options">
+              <el-checkbox v-model="ch.functions.numbered">各模块功能点从 1 编号</el-checkbox>
+            </div>
             <div v-for="(g, gi) in ch.functions.groups" :key="gi" class="block-card">
               <div class="block-head">
                 <el-input v-model="g.name" class="name-input" placeholder="分组名（如：前台用户端功能）" />
@@ -118,13 +125,16 @@
               </div>
               <div v-for="(m, mi) in g.modules" :key="mi" class="module-card">
                 <div class="block-head">
-                  <el-input v-model="m.name" class="name-input" placeholder="模块名（如：账户管理）" />
-                  <span class="block-no text-3">5.{{ gi + 1 }}.{{ mi + 1 }}</span>
+                  <el-input v-if="!m.inline" v-model="m.name" class="name-input" placeholder="模块名（如：账户管理）" />
+                  <span v-if="!m.inline" class="block-no text-3">5.{{ gi + 1 }}.{{ moduleNo(g.modules, mi) }}</span>
+                  <el-checkbox :model-value="Boolean(m.inline)" @update:model-value="setModuleInline(m, g.name, $event)">
+                    功能点直接列在分组下
+                  </el-checkbox>
                   <el-button text type="danger" @click="g.modules.splice(mi, 1)">
                     <Icon icon="ri:delete-bin-line" />
                   </el-button>
                 </div>
-                <ItemsEditor v-model="m.points" add-text="添加功能点（支持/查看/提供 开头）" />
+                <ItemsEditor v-model="m.points" :class="{ 'numbered-items': ch.functions.numbered }" add-text="添加功能点（支持/查看/提供 开头）" />
                 <el-input v-model="m.note" placeholder="可选：范围划界说明（导出为灰色'说明：xxx'）" style="margin-top: 8px" />
               </div>
               <el-button size="small" plain @click="g.modules.push({ name: '', points: [''], note: '' })">
@@ -144,16 +154,33 @@
           <section :id="ch.data_scope.heading" data-key="data_scope" class="page-card chapter-card">
             <h3>{{ ch.data_scope.heading }}</h3>
             <p class="hint">每行一个数据实体，格式：实体名：字段1、字段2…</p>
-            <ItemsEditor v-model="ch.data_scope.items" add-text="添加数据实体" />
+            <div class="chapter-options">
+              <el-checkbox v-model="ch.data_scope.numbered">数据实体按数字编号</el-checkbox>
+            </div>
+            <ItemsEditor v-model="ch.data_scope.items" :class="{ 'numbered-items': ch.data_scope.numbered }" add-text="添加数据实体" />
           </section>
 
           <section :id="ch.tech.heading" data-key="tech" class="page-card chapter-card">
             <h3>{{ ch.tech.heading }}</h3>
             <el-input v-model="ch.tech.intro" type="textarea" :rows="2" placeholder="技术架构总述" style="margin-bottom: 12px" />
-            <div class="sub-title">8.1 技术选型（三列表格）</div>
-            <TableEditor v-model="ch.tech.stack_table" :headers="['层级', '技术选型', '版本说明']" add-text="添加技术项" />
+            <el-input v-model="ch.tech.stack_heading" class="section-title-input" aria-label="技术栈小节标题" placeholder="8.1 技术选型" />
+            <div class="table-edit-scroll">
+              <div class="table-edit-grid" :style="{ '--table-columns': stackHeaders.length }">
+                <div class="table-header-inputs">
+                  <el-input v-for="(header, hi) in stackHeaders" :key="hi" :model-value="header" size="small"
+                    :aria-label="`技术选型表第 ${hi + 1} 列表头`" placeholder="表头"
+                    @update:model-value="setTableHeader(ch.tech, 'stack_headers', stackHeaders, hi, $event)" />
+                </div>
+                <TableEditor :model-value="ch.tech.stack_table" :headers="columnKeys(stackHeaders)" add-text="添加技术项"
+                  @update:model-value="ch.tech.stack_table = denseTableRows($event)" />
+              </div>
+            </div>
             <div class="sub-title">8.2 项目结构</div>
+            <div class="chapter-options">
+              <el-checkbox v-model="ch.tech.numbered">目录按数字编号</el-checkbox>
+            </div>
             <div v-for="(s, si) in ch.tech.structure" :key="si" class="struct-row">
+              <span v-if="ch.tech.numbered" class="struct-no text-3">{{ si + 1 }}.</span>
               <el-input v-model="s.dir" placeholder="目录（如 backend/）" style="width: 220px" />
               <el-input v-model="s.desc" class="desc-input" placeholder="该目录职责说明" />
               <el-button text type="danger" @click="ch.tech.structure.splice(si, 1)">
@@ -163,10 +190,40 @@
             <el-button size="small" plain style="margin-top: 8px" @click="ch.tech.structure.push({ dir: '', desc: '' })">
               <Icon icon="ri:add-line" /> 添加目录
             </el-button>
+
+            <div class="sub-title">附加内容</div>
+            <div v-for="({ block, headers }, bi) in techBlocks" :key="bi" class="block-card">
+              <div class="block-head">
+                <el-input v-if="typeof block.label === 'string'" v-model="block.label" class="name-input"
+                  aria-label="附加小节标题" placeholder="小节标题" />
+                <span v-else class="name-input">{{ headers ? '表格' : '段落' }}</span>
+                <el-button text type="danger" aria-label="删除附加内容" @click="ch.tech.extra_blocks.splice(bi, 1)">
+                  <Icon icon="ri:delete-bin-line" />
+                </el-button>
+              </div>
+              <div v-if="headers" class="table-edit-scroll">
+                <div class="table-edit-grid" :style="{ '--table-columns': headers.length }">
+                  <div class="table-header-inputs">
+                    <el-input v-for="(header, hi) in headers" :key="hi" :model-value="header" size="small"
+                      :aria-label="`附加表格第 ${hi + 1} 列表头`" placeholder="表头"
+                      @update:model-value="setTableHeader(block, 'headers', headers, hi, $event)" />
+                  </div>
+                  <TableEditor :model-value="block.rows" :headers="columnKeys(headers)" add-text="添加行"
+                    @update:model-value="block.rows = denseTableRows($event)" />
+                </div>
+              </div>
+              <el-input v-else-if="typeof block.text === 'string'" v-model="block.text" type="textarea" :rows="2" aria-label="附加段落" />
+            </div>
+            <div class="extra-actions">
+              <el-button size="small" plain @click="addTechBlock({ label: '' })"><Icon icon="ri:add-line" /> 添加小节标题</el-button>
+              <el-button size="small" plain @click="addTechBlock({ text: '' })"><Icon icon="ri:add-line" /> 添加段落</el-button>
+              <el-button size="small" plain @click="addTechBlock({ headers: ['', ''], rows: [['', '']] })"><Icon icon="ri:add-line" /> 添加表格</el-button>
+            </div>
           </section>
 
           <section :id="ch.database.heading" data-key="database" class="page-card chapter-card">
-            <h3>{{ ch.database.heading }}</h3>
+            <h3>{{ ch.database.source_heading || ch.database.heading }}</h3>
+            <el-input v-model="ch.database.source_heading" class="section-title-input" aria-label="数据库设计章节标题" :placeholder="ch.database.heading" />
             <el-input v-model="ch.database.intro" type="textarea" :rows="2" placeholder="数据库总体约定" style="margin-bottom: 12px" />
             <div v-for="(t, ti) in ch.database.tables" :key="ti" class="block-card">
               <div class="block-head">
@@ -177,6 +234,8 @@
                 </el-button>
               </div>
               <TableEditor v-model="t.columns" :headers="['字段名', '类型', '说明']" add-text="添加字段" />
+              <ItemsEditor class="table-notes" :model-value="t.notes || []" type="textarea" add-text="添加表后说明"
+                @update:model-value="t.notes = $event" />
             </div>
             <el-button plain class="block-btn" @click="ch.database.tables.push({ name: '', columns: [['', '', '']] })">
               <Icon icon="ri:add-line" /> 添加数据表
@@ -277,6 +336,49 @@ const QUICK_SUGGESTIONS = [
 const ch = computed(() => doc.value.chapters)
 // 原文直用文档（mode=raw）：没有九章结构，走纯文本编辑分支
 const isRaw = computed(() => doc.value?.mode === 'raw')
+
+const STACK_HEADERS = ['层级', '技术选型', '版本说明']
+const stackHeaders = computed(() => {
+  const { stack_headers, stack_table } = ch.value.tech
+  return tableHeaders(stack_headers?.length ? stack_headers : STACK_HEADERS, stack_table)
+})
+const techBlocks = computed(() => (ch.value.tech.extra_blocks || []).map((block) => ({
+  block,
+  headers: Array.isArray(block.headers) ? tableHeaders(block.headers, block.rows) : null,
+})))
+
+function tableHeaders(headers, rows) {
+  const width = rows.reduce((size, row) => Math.max(size, row.length), Math.max(headers.length, 1))
+  return Array.from({ length: width }, (_, i) => headers[i] ?? '')
+}
+
+function setTableHeader(target, key, headers, index, value) {
+  target[key] = headers.map((header, i) => i === index ? value : header)
+}
+
+// 表头由本页编辑，行编辑器用列位置作键，允许原表的表头重名。
+function columnKeys(headers) {
+  return headers.map((_, i) => String(i))
+}
+
+// 编辑不齐的导入行时，补齐中间的空单元格。
+function denseTableRows(rows) {
+  return rows.map((row) => Array.from(row, (cell) => cell ?? ''))
+}
+
+function addTechBlock(block) {
+  const tech = ch.value.tech
+  tech.extra_blocks = [...(tech.extra_blocks || []), block]
+}
+
+function moduleNo(modules, index) {
+  return modules.slice(0, index + 1).filter((module) => !module.inline).length
+}
+
+function setModuleInline(module, groupName, inline) {
+  module.inline = inline
+  if (inline && !module.name?.trim()) module.name = groupName.trim() || '功能点'
+}
 
 const chapterList = computed(() => [
   { key: 'goal', title: '项目目标' },
@@ -495,6 +597,10 @@ onBeforeUnmount(() => {
 .chapter-card h3 { margin: 0 0 6px; font-size: 15px; color: var(--text); }
 .hint { font-size: 12px; color: var(--text-3); margin: 0 0 12px; }
 .sub-title { font-weight: 600; font-size: 13.5px; margin: 14px 0 8px; color: var(--text); }
+.section-title-input { margin: 4px 0 8px; }
+.chapter-options { display: flex; gap: 0 14px; flex-wrap: wrap; margin-bottom: 8px; }
+.chapter-options :deep(.el-checkbox) { margin-right: 0; }
+.numbered-items :deep(.item-no)::after { content: '.'; }
 
 .block-card { border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px; margin-bottom: 12px; }
 .block-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
@@ -504,9 +610,20 @@ onBeforeUnmount(() => {
   border-left: 3px solid color-mix(in srgb, var(--brand) 28%, transparent);
   padding-left: 12px; margin-bottom: 12px;
 }
-.struct-row { display: flex; gap: 8px; margin-bottom: 8px; }
+.struct-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.struct-no { min-width: 20px; font-size: 12px; }
 .desc-input { flex: 1; }
 .block-btn { width: 100%; }
+.table-edit-scroll { overflow-x: auto; }
+.table-edit-grid { min-width: calc(7rem * var(--table-columns) + 3rem); }
+.table-header-inputs, .table-edit-grid :deep(.te-row) {
+  display: grid; grid-template-columns: repeat(var(--table-columns), minmax(0, 1fr)) 36px;
+  gap: 6px; padding: 6px 8px;
+}
+.table-edit-grid :deep(.te-head) { display: none; }
+.table-notes { margin-top: 8px; }
+.extra-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.extra-actions .el-button { margin-left: 0; }
 
 /* ===== AI 修改对话框 ===== */
 .ar-body { display: flex; flex-direction: column; gap: 12px; }

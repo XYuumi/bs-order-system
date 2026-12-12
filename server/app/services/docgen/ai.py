@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from ...config import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL, DEEPSEEK_TIMEOUT
 from ...urlguard import assert_safe_url
 from ..settings_svc import get_setting
+from .source_tech import SourceTechnology, source_technology
 from .template import CHAPTER_ORDER, build_template_doc, normalize_doc, selection_conflict
 
 SYSTEM_PROMPT = (
@@ -38,7 +39,7 @@ SCHEMA_PROMPT = """请为题目「{title}」编写完整的开发需求书，技
     "data_scope": {{"items": ["每个数据实体一行，格式『实体名：字段1、字段2、…』，8~10 行"]}},
     "tech": {{
       "intro": "一段技术架构说明",
-      "stack_table": [["层级", "技术选型", "版本说明"] x 8~12 行，必须与给定技术栈偏好一致],
+      "stack_table": [["层级", "技术选型", "版本说明"]，客户提供选型表时沿用行数、顺序和选型，否则按实际技术组合列出],
       "structure": [{{"dir": "目录名", "desc": "该目录职责说明"}} x 5~8 项，覆盖 backend/frontend 或 src/webapp、sql、docs、部署脚本]
     }},
     "database": {{
@@ -51,20 +52,28 @@ SCHEMA_PROMPT = """请为题目「{title}」编写完整的开发需求书，技
 硬性要求：
 1. 功能模块必须贴合题目业务域（前台 6~8 个、后台 6~8 个模块），禁止出现与题目无关的通用凑数模块；
 2. 数据库表必须为该题目定制（如题目是宠物医院则出 pet/owner/appointment 等表），禁止用 biz_info 这类泛型表名；
-3. 技术选型必须与题目匹配（题目为准）：题目指明的语言/框架/平台（如 Python、Django、Flask、SpringBoot、JSP、微信小程序、Swing 等）必须作为技术栈核心；{tech_rule}
+3. 技术选型必须符合以下要求。{tech_rule}
 4. 要点句式统一：功能点以「支持/查看/提供」开头，角色职责以动词开头；
 5. 全文不出现价格、工期、交付物、公司署名等商务信息。{context_blocks}"""
 
 
-def _tech_rules(tech_stack: str | None, has_context: bool) -> tuple[str, str]:
-    """返回 (tech 展示值, 硬性要求第 3 条补充)。技术栈留空时由 AI 按题目自行选型，不再默认 SpringBoot。"""
+def _tech_rules(tech_stack: str | None, has_context: bool, source: SourceTechnology) -> tuple[str, str]:
+    """返回技术栈展示值，以及生成时必须遵守的选型要求。"""
     tech = (tech_stack or "").strip()
+    if source.label:
+        selected = json.dumps(source.rows, ensure_ascii=False)
+        return source.label, (
+            f"客户资料已明确选型（各行为层级、技术、版本说明）：{selected}。"
+            "沿用这些选型和明确版本，第八章、数据库设计、项目目录及全文描述保持一致。"
+            "只为原始资料未指定的层级选择必要技术，题目中的选择不得替换原始资料的明确要求。"
+            + (f"订单另有兼容的技术偏好「{tech}」，原始资料未指定的层级可据此补充。" if tech else "")
+        )
     if tech:
         return tech, f"给定技术栈偏好为「{tech}」，若与题目指明的语言/平台冲突，必须以题目为准并采用与题目一致的技术组合。"
     if has_context:
         return "未指定", (
-            "技术栈未指定：请根据题目与客户原始需求选择最合适的技术组合，"
-            "题目指明语言/框架/平台时必须以其为核心（如题目含 Python 则用 Python 系技术栈）。"
+            "先阅读客户资料，沿用其中明确的技术选型、版本和非表格中的技术要求。"
+            "资料确实未指定时，结合题目和应用场景选择必要的技术。"
         )
     return "未指定（由你按题目选型）", \
         "技术栈未指定：请根据题目选择最合适的技术组合，题目指明语言/框架/平台时必须以其为核心（如题目含 Python 则用 Python 系技术栈）。"
@@ -353,15 +362,21 @@ class _GeneratedChapters(BaseModel):
     database: _Database
 
 
-def _validated_generation(raw, title: str, tech_stack: str | None) -> dict:
+def _validated_generation(raw, title: str, tech_stack: str | None, source: SourceTechnology | None = None) -> dict:
     try:
         chapters = _GeneratedChapters.model_validate(raw.get("chapters") if isinstance(raw, dict) else None)
     except ValidationError as exc:
         raise AIGenerationError("AI 返回的九章或技术选型不完整，请重试") from exc
-    if selection_conflict(title, tech_stack, chapters.tech.stack_table, chapters.database.intro):
+    source_selected = source is not None and source.label
+    if selection_conflict("" if source_selected else title, tech_stack, chapters.tech.stack_table, chapters.database.intro):
         raise AIGenerationError("AI 返回的框架或数据库选型与指定要求或章节内容冲突，请核对后重试")
+    if source_selected and not source.agrees_with_generation(chapters.tech.stack_table, chapters.database.intro):
+        raise AIGenerationError("AI 返回的技术选型缺少客户资料中指定的核心技术或与其冲突，请核对后重试")
     # 仅保留经过校验的九章，不允许模型自行指定 raw/imported 模式。
     document = {"chapters": chapters.model_dump(mode="json", exclude_none=True)}
+    if source_selected:
+        tech = document["chapters"]["tech"]
+        tech["stack_table"] = source.merge_generation_rows(tech["stack_table"])
     if isinstance(raw.get("title"), str) and raw["title"].strip():
         document["title"] = raw["title"]
     return normalize_doc(document, title, tech_stack)
@@ -370,6 +385,11 @@ def _validated_generation(raw, title: str, tech_stack: str | None) -> dict:
 def generate_by_ai(db: Session, title: str, tech_stack: str | None, *, order_id: str | None = None,
                    user_id: int | None = None, source_text: str | None = None,
                    notes: str | None = None) -> dict:
+    source = source_technology(source_text)
+    if not source.label:
+        source = source_technology(notes)
+    if source.conflicts_with(tech_stack):
+        raise AIGenerationError("客户资料的技术选型与订单已填写的技术栈冲突，请核对后重试")
     cfg = get_ai_config(db)
     if not cfg["key"]:
         raise AIGenerationError("未配置 DeepSeek API Key（可在系统设置页填写）")
@@ -394,7 +414,7 @@ def generate_by_ai(db: Session, title: str, tech_stack: str | None, *, order_id:
     if blocks:
         blocks += "\n\n以客户需求为准，题目仅用于把握业务域与措辞；不要照抄原文口语，统一转为规范书面语。"
 
-    tech, tech_rule = _tech_rules(tech_stack, has_context=bool(blocks))
+    tech, tech_rule = _tech_rules(tech_stack, has_context=bool(blocks), source=source)
     payload = {
         "model": cfg["model"],
         "messages": [
@@ -458,7 +478,7 @@ def generate_by_ai(db: Session, title: str, tech_stack: str | None, *, order_id:
 
     if strategy.startswith("truncation-repair"):
         raise AIGenerationError("AI 返回内容不完整，请重试")
-    return _validated_generation(raw, title, tech_stack)
+    return _validated_generation(raw, title, tech_stack, source)
 
 
 REVISE_SYSTEM_PROMPT = (

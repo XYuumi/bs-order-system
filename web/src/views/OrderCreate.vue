@@ -206,15 +206,18 @@
             </el-checkbox>
             <div class="text-3 field-hint">
               <template v-if="sourceDoc.is_system_json">
-                起草时直接导入系统需求书。需求要点单独保存，技术栈可手动填写。
+                起草时直接导入系统需求书。需求要点单独保存。
               </template>
               <template v-else-if="sourceRefGen">
-                {{ sourceDoc.ai_ready ? 'AI 会参考文档与需求要点，改写生成九章需求书。' : '请先配置 AI 以使用参考生成，也可取消勾选解析原文。' }}
+                {{ sourceDoc.ai_ready ? 'AI 会沿用文档中明确的技术选型，结合需求要点改写九章内容和结构。' : '请先配置 AI 以使用参考生成，也可取消勾选解析原文。' }}
               </template>
               <template v-else>
                 优先按章节规则整理原文。{{ sourceDoc.ai_ready ? '必要时用 AI 辅助归类，无法归类时展示原文。' : '规则整理失败时展示原文。' }}
-                需求要点单独保存，技术栈可手动填写。
+                需求要点单独保存。
               </template>
+              <div v-if="sourceDoc.source_tech_stack">
+                从文档识别到 {{ sourceDoc.source_tech_stack }}。{{ form.tech_stack ? '已填技术栈会保留，请核对是否一致。' : '详情页解析或起草成功后自动回填。' }}
+              </div>
             </div>
           </div>
 
@@ -391,7 +394,7 @@
                 clearable
                 style="width: 100%"
               />
-              <div v-if="!form.tech_stack" class="text-3 field-hint">留空时按空值建单。详情页 AI 起草成功后，有效的技术选型会自动回填。</div>
+              <div v-if="!form.tech_stack" class="text-3 field-hint">留空时先按空值建单。解析文档后从原文回填，AI 起草时优先采用文档选型。</div>
             </el-form-item>
           </div>
 
@@ -564,7 +567,7 @@ const duplicates = ref([])
 const parsing = ref(false)
 const dragging = ref(false)
 const sourceDoc = ref(null)
-// 文本默认用于 AI 参考生成，系统 JSON 在两种模式下都直接导入。
+// 九章文档优先原文解析，改写需主动勾选。
 const sourceRefGen = ref(true)
 const fileInputRef = ref(null)
 
@@ -918,6 +921,7 @@ async function handleFile(file) {
     const fd = new FormData()
     fd.append('file', file)
     const data = await http.post('/orders/parse-requirement-file', fd, { timeout: 120000 })
+    sourceRefGen.value = !data.format_matched && data.ai_ready
     sourceDoc.value = data
     ElMessage.success(data.message)
   } catch {
