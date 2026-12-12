@@ -7,11 +7,11 @@
 from __future__ import annotations
 
 import json
-import random
 import re
 import secrets
 import sys
 from datetime import date, datetime, timedelta
+from random import Random
 
 sys.path.insert(0, ".")
 
@@ -28,8 +28,6 @@ def _require_demo_db(db) -> None:
     name = db.scalar(text("SELECT DATABASE()"))
     if not name or not name.endswith("_demo"):
         raise RuntimeError("只允许在独立的 *_demo 演示库中生成或清理，已停止")
-
-random.seed(20261018)
 
 TITLES = [
     "基于SpringBoot的宠物医院管理系统设计与实现", "基于Django的高校实验室预约管理系统",
@@ -53,6 +51,8 @@ TECH = ["SpringBoot+Vue3", "Django", "SpringBoot+Vue3", "JSP+Servlet", "Flask"]
 
 def create() -> int:
     db = SessionLocal()
+    # 固定种子只用于可复现的订单样本，不修改进程全局随机状态。
+    sample = Random(20261018)
     demo_pw = secrets.token_urlsafe(9)
     try:
         _require_demo_db(db)
@@ -73,48 +73,48 @@ def create() -> int:
         seq_by_date: dict[date, int] = {}
         status_pool = (["closed"] * 13 + ["completed"] * 6 + ["in_progress"] * 6 +
                        ["pending"] * 3 + ["after_sale"] * 1 + ["cancelled"] * 1)
-        random.shuffle(status_pool)
+        sample.shuffle(status_pool)
 
         for i, title in enumerate(TITLES):
-            days_ago = random.randint(2, 240)
-            created = now - timedelta(days=days_ago, hours=random.randint(0, 12))
+            days_ago = sample.randint(2, 240)
+            created = now - timedelta(days=days_ago, hours=sample.randint(0, 12))
             od = created.date()
             seq_by_date[od] = seq_by_date.get(od, 0) + 1
             order_id = f"demo{od.strftime('%y%m%d')}-{seq_by_date[od]:03d}"
 
-            quality = random.choice(qualities)
+            quality = sample.choice(qualities)
             mult = float(quality.multiplier)
             order = Order(
                 id=order_id, order_date=od, seq=seq_by_date[od],
                 title=title, quality_id=quality.id, multiplier=mult,
                 owner_price=round(300 * mult, 2), agent_price=round(50 * mult, 2),
-                status="pending", deploy_status="undeployed",
-                deadline=(created + timedelta(days=random.randint(10, 40))).date(),
-                tech_stack=random.choice(TECH),
-                customer_info=random.choice(["QQ 客户", "微信客户", "转介绍", None, None]),
-                agent_user_id=random.choice([agent_a.id, agent_b.id, None, None]),
-                assignee_user_id=random.choice([staff.id, staff.id, admin.id]),
-                created_by=random.choice([admin.id, staff.id]),
+                status="pending", deploy_status="undeployed", project_type="thesis",
+                deadline=(created + timedelta(days=sample.randint(10, 40))).date(),
+                tech_stack=sample.choice(TECH),
+                customer_info=sample.choice(["QQ 客户", "微信客户", "转介绍", None, None]),
+                agent_user_id=sample.choice([agent_a.id, agent_b.id, None, None]),
+                assignee_user_id=sample.choice([staff.id, staff.id, admin.id]),
+                created_by=sample.choice([admin.id, staff.id]),
                 created_at=created, updated_at=created,
             )
 
             status = status_pool[i % len(status_pool)]
             if status != "pending":
-                order.accepted_at = created + timedelta(days=random.randint(1, 3))
+                order.accepted_at = created + timedelta(days=sample.randint(1, 3))
                 order.status = "in_progress"
                 if status in ("completed", "closed", "after_sale"):
-                    order.completed_at = order.accepted_at + timedelta(days=random.randint(3, 21))
+                    order.completed_at = order.accepted_at + timedelta(days=sample.randint(3, 21))
                     order.status = "completed"
-                    order.deploy_status = random.choice(["deployed", "deployed", "undeployed", "not_required"])
+                    order.deploy_status = sample.choice(["deployed", "deployed", "undeployed", "not_required"])
                     if status in ("closed", "after_sale"):
-                        order.closed_at = order.completed_at + timedelta(days=random.randint(1, 5))
+                        order.closed_at = order.completed_at + timedelta(days=sample.randint(1, 5))
                         order.status = "closed" if status == "closed" else "after_sale"
                 elif status == "cancelled":
                     order.status = "cancelled"
             else:
                 order.status = "pending"
 
-            if random.random() < 0.6:
+            if sample.random() < 0.6:
                 order.requirement = json.dumps(build_template_doc(title, order.tech_stack), ensure_ascii=False)
                 order.requirement_source = "template"
                 order.requirement_updated_at = order.created_at + timedelta(hours=2)

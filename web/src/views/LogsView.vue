@@ -23,7 +23,7 @@
         <template #left>
           <span class="toolbar-hint">
             <Icon icon="ri:shield-keyhole-line" />
-            仅展示你有权查看的操作记录；非管理员详情不含真实价
+            仅管理员可查看成交价
           </span>
         </template>
       </DataTableToolbar>
@@ -173,8 +173,8 @@ function detailText(row) {
   if (row.action === 'order_create') {
     const parts = [`题目：${d.title || '-'}`, `品质：${d.quality || '-'}`]
     // 后端已对非管理员脱敏，前端同样不做任何兜底展示
-    if (auth.isAdmin && d.owner_price != null) parts.push(`真实价 ¥${d.owner_price}`)
-    if (d.agent_price != null) parts.push(`代理价 ¥${d.agent_price}`)
+    if (auth.isAdmin && d.owner_price != null) parts.push(`成交价 ¥${d.owner_price}`)
+    if (d.agent_price != null) parts.push(`写手价 ¥${d.agent_price}`)
     return parts.join('｜')
   }
   const hidden = ['owner_price', 'multiplier']

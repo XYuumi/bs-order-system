@@ -78,14 +78,14 @@ def test_api_v1_bearer_token_auth(staff_client):
 
 
 def test_quality_update_rejects_owner_below_agent(admin_client):
-    """自定义真实价低于代理价必须拒绝，防止负毛利订单绕过下单口径。"""
+    """自定义成交价低于写手价必须拒绝，防止负毛利订单绕过下单口径。"""
     resp = admin_client.put(
         "/api/qualities/white",
         json={"owner_price_override": 1, "agent_price_override": 100},
         headers={"X-Confirm-Password": ADMIN_PASSWORD},
     )
     assert resp.status_code == 400, resp.text
-    assert "不能低于代理价" in resp.json()["detail"]
+    assert "不能低于写手价" in resp.json()["detail"]
 
     # 确认没有残留脏数据
     view = admin_client.get("/api/qualities").json()["qualities"]

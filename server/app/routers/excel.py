@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, time, timedelta
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import quote
@@ -25,6 +25,7 @@ from ..services.oplog import log_op
 from ..services.order_no import CUSTOM_NO_RE
 from ..services.order_svc import create_order, order_query
 from ..services.pricing import get_quality_by_code
+from .filters import filter_created_at
 
 logger = logging.getLogger(__name__)
 
@@ -102,14 +103,12 @@ def export_orders(
     user: User = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
-    """导出订单 xlsx：管理员含真实价与毛利，协助者不含真实价。
+    """导出订单 xlsx。管理员可见成交价、写手价与毛利，写手仅可见写手价。
 
     筛选条件与 /api/orders 列表保持一致，便于「筛完直接导出」。
     """
     if status and status not in ORDER_STATUSES:
         raise HTTPException(status_code=400, detail=f"订单状态无效：{status}")
-    if date_from and date_to and date_from > date_to:
-        raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
 
     q = order_query(db, streaming=True)
     if status:
@@ -123,10 +122,7 @@ def export_orders(
         q = q.filter(or_(Order.title.like(kw), Order.id.like(kw)))
     if agent_id:
         q = q.filter(Order.agent_user_id == agent_id)
-    if date_from:
-        q = q.filter(Order.created_at >= datetime.combine(date_from, time.min))
-    if date_to and date_to < date.max:
-        q = q.filter(Order.created_at < datetime.combine(date_to + timedelta(days=1), time.min))
+    q = filter_created_at(q, Order.created_at, date_from, date_to)
     if agent_username:
         agent = db.query(User).filter(User.username == agent_username.strip()).first()
         if not agent:
@@ -230,7 +226,7 @@ def _parse_order_row(
 
     owner_price: Decimal | None = None
     if allow_owner_price:
-        owner_price = excel_io.parse_decimal(item.get("真实价"), field="真实价")
+        owner_price = excel_io.parse_decimal(item.get("成交价"), field="成交价")
 
     # 可选“单号”列：导入历史项目保留原编号；填了就先做格式校验（重复/冲突在写入时校验）
     order_no = excel_io.clean_text(item.get("单号"))
@@ -257,7 +253,7 @@ def import_orders(
     request: Request,
     file: UploadFile = File(...),
     dry_run: int = Form(default=0),
-    # 订单/客户 Excel 导入导出限管理员与写手（README）：写手可协助导入，但不能通过 Excel 指定真实价
+    # 写手可协助导入，但不能通过 Excel 指定成交价。
     user: User = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
@@ -265,11 +261,13 @@ def import_orders(
     # openpyxl 及 SQLAlchemy 都是同步操作，将整次导入放在 FastAPI 工作线程中。
     data = _read_upload(file)
     try:
-        _, rows = excel_io.read_sheet(
+        headers, rows = excel_io.read_sheet(
             data,
             required=("标题", "品质代码"),
             aliases=excel_io.ORDER_IMPORT_ALIASES,
         )
+        if sum(name in ("真实价", "成交价") for name in headers) > 1:
+            raise excel_io.ExcelError("成交价列重复，请只保留一列（旧模板的“真实价”也代表成交价）")
     except excel_io.ExcelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

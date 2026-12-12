@@ -216,9 +216,9 @@ function roleLabel(role) {
 }
 
 const roleOptions = [
-  { label: '管理员（全部权限，见真实价）', value: 'admin' },
-  { label: '写手（做单/上传/回传状态）', value: 'staff' },
-  { label: '代理/销售（只见代理价 + API）', value: 'agent' },
+  { label: '管理员（全部权限，见成交价与写手价）', value: 'admin' },
+  { label: '写手（制作与交付，见写手价）', value: 'staff' },
+  { label: '代理/销售（本人订单，见成交价）', value: 'agent' },
 ]
 
 const dlg = reactive({

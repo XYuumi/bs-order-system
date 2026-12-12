@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, field
 
 from .template import build_empty_doc
@@ -144,6 +145,9 @@ def _chapter_key(rest: str) -> tuple[str | None, int]:
     防止把「具备普通组员的全部功能」这类带关键词的句子当成章标题。
     """
     core = _TAIL_PAREN.sub("", rest).strip(" ：:")
+    # 仅识别完整章名，避免把「用户分析功能」或「用户需求分析」划进角色定义。
+    if core in {"用户分析", "系统用户分析", "目标用户分析", "用户群体分析"}:
+        return "roles", 0
     best_key, best_len = None, 0
     for key, words in CHAPTER_KEYWORDS:
         for word in words:
@@ -161,7 +165,7 @@ def _chapter_candidate(line: str) -> tuple[str, int, str | None, int] | None:
     返回 (编号风格, 序号, 章节键, 关键词之外的字数)；章节键为 None 表示像章标题但归不进
     九章（如「十、售后服务」）。不是章标题形态返回 None。
     """
-    text = line.strip()
+    text = re.sub(r"^#{1,6}\s+", "", line.strip())
     if not text or len(text) > 30:
         return None
     if _SUB_NUM_3.match(text) or _SUB_NUM.match(text):
@@ -229,8 +233,7 @@ class ChapterScan:
 def scan_chapters(lines: list[str]) -> ChapterScan:
     """预扫描全文，确定哪些行是章标题。
 
-    同一份文档里章序号只用一种写法：每种编号风格各求一条「序号递增的最长链」，
-    取最长的那条作为章标题（九章文档是 9，被误当候选的正文条目只有零星几个）。
+    每种编号风格各找一条序号递增的最长链，选出主要风格后补齐明确的缺章。
     """
     cands: list[tuple] = []  # (行号, 编号风格, 序号, 章节键, 关键词之外的字数)
     for idx, line in enumerate(lines):
@@ -239,12 +242,22 @@ def scan_chapters(lines: list[str]) -> ChapterScan:
             cands.append((idx, *cand))
     scan = ChapterScan()
     chain: list[tuple] = []
-    for style in {c[1] for c in cands}:
+    # 等长时优先「第X章」等明确章号，避免集合迭代顺序改变解析结果。
+    for style, _ in _HEAD_FORMS:
         best = _longest_chain([c for c in cands if c[1] == style and c[3] is not None])
         if len(best) > len(chain):
             scan.style, chain = style, best
     if scan.style is None:
         return scan
+    if scan.style != "di":
+        # 例如「二、建设范围 / 第三章 用户分析 / 四、业务场景」。只补相邻标题间
+        # 唯一缺失的序号，不能把正文里重新编号的条目当成章标题。
+        for cand in cands:
+            if cand[1] != "di" or cand[3] is None:
+                continue
+            pos = bisect_left(chain, cand)
+            if 0 < pos < len(chain) and chain[pos - 1][2] + 1 == cand[2] == chain[pos][2] - 1:
+                chain.insert(pos, cand)
     scan.headings = [(c[0], c[3]) for c in chain]
     # 同一风格下、序号接在章序列之后的非九章标题：原文带有九章之外的章，不能按九章原样导入
     sequence = [(c[0], c[2]) for c in chain]
@@ -533,13 +546,6 @@ def text_to_doc(title: str, text: str) -> dict | None:
             i += 1
             continue
 
-        # 角色章节：短行（≤8字）且非编号/非列点 → 新角色名（如"巡检员"、"系统管理员"）
-        if cur == "roles" and len(stripped) <= 8 and not _BULLET.match(stripped):
-            cur_role = {"name": stripped, "points": []}
-            ch["roles"]["roles"].append(cur_role)
-            i += 1
-            continue
-
         item = _BULLET.sub("", stripped)
 
         if cur in (None, "goal"):
@@ -547,12 +553,16 @@ def text_to_doc(title: str, text: str) -> dict | None:
         elif cur in _ITEM_CHAPTERS:
             ch[cur]["items"].append(item)
         elif cur == "roles":
-            role_def = _role_def(stripped)
+            role_def = _role_def(item)
             if role_def and (cur_role is None or role_def[0] != cur_role["name"]):
                 cur_role = {"name": role_def[0], "points": [role_def[1]]}  # 「角色名：职责」各成一个角色
                 ch["roles"]["roles"].append(cur_role)
             elif role_def:
                 cur_role["points"].append(role_def[1])  # 同一角色的又一条定义
+            elif len(stripped) <= 8 and not _BULLET.match(stripped) and not _name_def(stripped):
+                # 先拆「读者：借书」等短定义，再处理单独成行的角色名。
+                cur_role = {"name": stripped, "points": []}
+                ch["roles"]["roles"].append(cur_role)
             elif cur_role is not None:
                 cur_role["points"].append(item)
             else:

@@ -3,17 +3,34 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from docx import Document
+from fastapi import HTTPException
 
 from app.routers import files
 from app.services import backup_svc, deliver, excel_io, files_svc, settings_svc, webhook
 from app.services.docgen import ai, normalize_doc, render_docx
 from app.services.docgen.extract import extract_text
 from app.services.docgen.importer import _split_md_row, skeleton_doc
+
+
+def test_concurrent_windows_directory_creation_rechecks_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(files_svc, "UPLOAD_DIR", tmp_path)
+    target = tmp_path / "order-1" / "video"
+    candidate = MagicMock()
+    candidate.absolute.return_value = target
+    candidate.drive = target.drive
+    extended = PureWindowsPath(r"\\?\C:\uploads\order-1\video")
+    candidate.resolve.side_effect = [extended, target]
+    assert files_svc._guard_path(candidate) == target
+    # 第二次解析确实指向其他订单时仍要拒绝。
+    candidate.resolve.side_effect = [extended, tmp_path / "order-2" / "video"]
+    with pytest.raises(HTTPException, match="越界"):
+        files_svc._guard_path(candidate)
 
 
 def test_custom_number_upload_and_delivery(admin_client, order_factory):

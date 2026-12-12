@@ -51,6 +51,37 @@ def test_unknown_api_returns_json_404(admin_client):
     assert resp.json()["detail"] == "接口不存在"
 
 
+def test_missing_assets_and_spa_delivery_links(app_client, tmp_path, monkeypatch):
+    from fastapi.staticfiles import StaticFiles
+    from app import main
+    from app.services.deliver import make_token
+
+    assets = tmp_path / "assets"
+    hidden = assets / ".mimosa"
+    hidden.mkdir(parents=True)
+    (hidden / "state.json").write_text("private")
+    (tmp_path / "index.html").write_text("app-shell")
+    (assets / "entry.js").write_text("script")
+    (tmp_path / "theme-init.js").write_text("theme")
+    monkeypatch.setattr(main, "web_files", StaticFiles(directory=tmp_path))
+
+    for path in ("/assets/missing.js", "/assets/missing", "/missing.css", "/assets/.mimosa/state.json"):
+        response = app_client.get(path)
+        assert response.status_code == 404
+        assert response.json() == {"detail": "静态资源不存在"}
+        assert app_client.head(path).status_code == 404
+
+    script = app_client.get("/assets/entry.js")
+    assert script.text == "script"
+    assert app_client.get("/assets/entry.js", headers={"If-None-Match": script.headers["etag"]}).status_code == 304
+    assert app_client.get("/theme-init.js").text == "theme"
+    for path in ("/", "/orders/123", "/settings/pricing", "/deliver/" + make_token("sample-1")):
+        response = app_client.get(path)
+        assert response.status_code == 200
+        assert response.text == "app-shell"
+        assert response.headers["cache-control"] == "no-cache"
+
+
 def test_security_headers(admin_client):
     resp = admin_client.get("/api/health")
     assert resp.headers["x-content-type-options"] == "nosniff"

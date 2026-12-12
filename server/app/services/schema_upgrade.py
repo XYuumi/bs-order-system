@@ -34,14 +34,15 @@ def _add_project_type_index(conn: Connection) -> None:
     ))
 
 
-def _backfill_project_type(conn: Connection) -> None:
+def _backfill_project_type(conn: Connection) -> int:
     """老数据回填：project_type 为空的历史订单按旧工种列映射
     （纯论文→纯论文；程序/艺术设计→纯程序设计，均不改变原“无论文流程”行为）。幂等。"""
-    conn.execute(text(
+    result = conn.execute(text(
         "UPDATE `orders` SET `project_type` = "
         "CASE WHEN `category` = 'thesis' THEN 'thesis' ELSE 'program' END "
         "WHERE `project_type` IS NULL"
     ))
+    return result.rowcount
 
 
 def _add_source_apply_mode(conn: Connection) -> None:
@@ -63,8 +64,14 @@ def ensure_columns(engine: Engine) -> None:
     for label, action in _UPGRADES:
         try:
             with engine.begin() as conn:
-                action(conn)
-            logger.warning(f"[upgrade] 已自动补齐: {label}")
+                affected = action(conn)
+            # DDL 成功返回 None。数据回填只有在确实修改了记录时才提示。
+            if affected is None:
+                logger.warning("[upgrade] 已自动补齐: %s", label)
+            elif affected > 0:
+                logger.warning("[upgrade] %s，影响 %d 行", label, affected)
+            elif affected < 0:
+                logger.warning("[upgrade] %s，影响行数未知", label)
         except OperationalError as exc:
             code = exc.orig.args[0] if getattr(exc, "orig", None) and exc.orig.args else None
             if code in _DUPLICATE_CODES:

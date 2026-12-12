@@ -1,7 +1,7 @@
 <template>
   <SettingsShell
     title="价格与品质"
-    description="基础价格与品质倍率决定下单价格；下单时快照，改价不影响历史订单"
+    description="价格在下单时记录，调价只影响后续订单"
     icon="ri:price-tag-3-line"
     :loading="loading"
   >
@@ -10,8 +10,8 @@
       <section class="settings-section">
         <div class="settings-section-head">
           <div>
-            <div class="settings-section-title">基础价格（白色品质 ×1）</div>
-            <p class="settings-section-desc">修改后需要输入登录密码二次确认；品质价格 = 基础价 × 品质倍率</p>
+            <div class="settings-section-title">基础价格</div>
+            <p class="settings-section-desc">默认按基础价乘品质倍率计算，优先使用各品质的自定义价。</p>
           </div>
           <div class="settings-head-actions">
             <el-button type="primary" :loading="savingBase" @click="saveBasePrices">保存价格</el-button>
@@ -20,11 +20,11 @@
 
         <div class="price-form">
           <div class="price-item">
-            <div class="p-label">真实基础价（你看到的）</div>
+            <div class="p-label">成交价基准（元）</div>
             <el-input-number
               v-model="form.owner_base_price"
               :min="0"
-              :precision="0"
+              :precision="2"
               :step="50"
               size="large"
               controls-position="right"
@@ -32,11 +32,11 @@
             />
           </div>
           <div class="price-item">
-            <div class="p-label">代理基础价（代理看到的）</div>
+            <div class="p-label">写手价基准（元）</div>
             <el-input-number
               v-model="form.agent_base_price"
               :min="0"
-              :precision="0"
+              :precision="2"
               :step="10"
               size="large"
               controls-position="right"
@@ -45,13 +45,7 @@
           </div>
         </div>
 
-        <el-alert
-          type="info"
-          show-icon
-          :closable="false"
-          class="price-tip"
-          title="品质价格 = 基础价 × 品质倍率（下单时快照，改价不影响历史订单）"
-        />
+        <div class="settings-section-title price-title">当前生效价格</div>
 
         <el-table :data="qualityPreview" size="small" class="price-table desktop-only" row-key="code">
           <el-table-column label="品质" width="110">
@@ -62,16 +56,16 @@
           <el-table-column label="倍率" width="90">
             <template #default="{ row }">×{{ row.multiplier }}</template>
           </el-table-column>
-          <el-table-column label="你的价格">
+          <el-table-column label="成交价">
             <template #default="{ row }">
               <b>¥{{ row.owner_price }}</b>
-              <span class="text-2 price-note">{{ row.owner_price_override != null ? '自定义' : '×' + row.multiplier }}</span>
+              <span v-if="row.owner_price_override != null" class="text-2 price-note">自定义</span>
             </template>
           </el-table-column>
-          <el-table-column label="代理价格">
+          <el-table-column label="写手价">
             <template #default="{ row }">
               <b class="agent-price">¥{{ row.agent_price }}</b>
-              <span class="text-2 price-note">{{ row.agent_price_override != null ? '自定义' : '×' + row.multiplier }}</span>
+              <span v-if="row.agent_price_override != null" class="text-2 price-note">自定义</span>
             </template>
           </el-table-column>
         </el-table>
@@ -84,14 +78,14 @@
             </div>
             <div class="pc-prices">
               <div class="pc-price">
-                <span class="pc-label">你的价格</span>
+                <span class="pc-label">成交价</span>
                 <b>¥{{ row.owner_price }}</b>
-                <span class="text-2 price-note">{{ row.owner_price_override != null ? '自定义' : '×' + row.multiplier }}</span>
+                <span v-if="row.owner_price_override != null" class="text-2 price-note">自定义</span>
               </div>
               <div class="pc-price">
-                <span class="pc-label">代理价格</span>
+                <span class="pc-label">写手价</span>
                 <b class="agent-price">¥{{ row.agent_price }}</b>
-                <span class="text-2 price-note">{{ row.agent_price_override != null ? '自定义' : '×' + row.multiplier }}</span>
+                <span v-if="row.agent_price_override != null" class="text-2 price-note">自定义</span>
               </div>
             </div>
           </div>
@@ -134,7 +128,7 @@
               />
             </template>
           </el-table-column>
-          <el-table-column label="自定义真实价" width="148">
+          <el-table-column label="自定义成交价" width="148">
             <template #default="{ row }">
               <el-input-number
                 v-model="row.owner_price_override"
@@ -147,7 +141,7 @@
               />
             </template>
           </el-table-column>
-          <el-table-column label="自定义代理价" width="148">
+          <el-table-column label="自定义写手价" width="148">
             <template #default="{ row }">
               <el-input-number
                 v-model="row.agent_price_override"
@@ -207,7 +201,7 @@
                 />
               </label>
               <label class="qc-field">
-                <span>自定义真实价</span>
+                <span>自定义成交价</span>
                 <el-input-number
                   v-model="row.owner_price_override"
                   :min="0"
@@ -218,7 +212,7 @@
                 />
               </label>
               <label class="qc-field">
-                <span>自定义代理价</span>
+                <span>自定义写手价</span>
                 <el-input-number
                   v-model="row.agent_price_override"
                   :min="0"
@@ -251,7 +245,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 
 import http from '../../api'
 import QualityBadge from '../../components/QualityBadge.vue'
@@ -268,20 +262,7 @@ const form = reactive({
   agent_base_price: 50,
 })
 
-const qualityPreview = computed(() =>
-  qualities.value
-    .filter((q) => q.enabled)
-    .map((q) => ({
-      code: q.code,
-      name: q.name,
-      color: q.color,
-      multiplier: Number(q.multiplier),
-      owner_price: q.owner_price,
-      agent_price: q.agent_price,
-      owner_price_override: q.owner_price_override ?? null,
-      agent_price_override: q.agent_price_override ?? null,
-    }))
-)
+const qualityPreview = ref([])
 
 onMounted(load)
 
@@ -300,6 +281,8 @@ async function load() {
 
 async function loadQualities() {
   const q = await http.get('/qualities')
+  // 展示已生效的倍率和价格，草稿留在下方编辑区。
+  qualityPreview.value = q.qualities.filter((row) => row.enabled)
   qualities.value = q.qualities.map((x) => ({
     ...x,
     multiplier: Number(x.multiplier),
@@ -362,12 +345,12 @@ async function saveQuality(row) {
   }
   const owner = normalizeOverride(row.owner_price_override)
   if (!owner.ok) {
-    ElMessage.warning('自定义真实价必须是不小于 0 的有效数字，或留空')
+    ElMessage.warning('自定义成交价必须是不小于 0 的有效数字，或留空')
     return
   }
   const agent = normalizeOverride(row.agent_price_override)
   if (!agent.ok) {
-    ElMessage.warning('自定义代理价必须是不小于 0 的有效数字，或留空')
+    ElMessage.warning('自定义写手价必须是不小于 0 的有效数字，或留空')
     return
   }
   if (!isValidNonNegative(row.sort)) {
@@ -409,7 +392,7 @@ async function saveQuality(row) {
 .price-form { display: flex; gap: 24px; align-items: flex-end; flex-wrap: wrap; }
 .price-item { min-width: 0; }
 .p-label { font-size: 12.5px; color: var(--text-2); margin-bottom: 6px; }
-.price-tip { margin-top: 14px; }
+.price-title { margin-top: 20px; }
 .price-table { margin-top: 12px; }
 .agent-price { color: var(--info); }
 .price-note { font-size: 11px; margin-left: 6px; font-weight: 400; }
@@ -438,7 +421,7 @@ async function saveQuality(row) {
 }
 .pc-price { min-width: 0; display: flex; align-items: baseline; gap: 3px; flex-wrap: wrap; }
 .pc-label { width: 100%; font-size: 11.5px; color: var(--text-3); margin-bottom: 2px; }
-.pc-price b { font-size: 14px; font-variant-numeric: tabular-nums; }
+.pc-price b { font-size: 14px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .pc-price .price-note { margin-left: 2px; }
 
 .qc-head { display: flex; align-items: center; gap: 10px; }
@@ -460,14 +443,12 @@ async function saveQuality(row) {
 @media (max-width: 768px) {
   .desktop-only { display: none; }
   .mobile-only { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
-  .price-form { gap: 14px; }
-  .price-item { flex: 1 1 100%; }
+  .price-form { gap: 10px; }
+  .price-item { flex: 1 1 138px; }
   .price-item :deep(.el-input-number) { width: 100% !important; }
-  .price-tip { margin-top: 12px; }
 }
 
 @media (max-width: 420px) {
-  .qc-grid,
-  .pc-prices { grid-template-columns: 1fr; }
+  .qc-grid { grid-template-columns: 1fr; }
 }
 </style>

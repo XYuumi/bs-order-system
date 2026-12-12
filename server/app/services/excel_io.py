@@ -63,9 +63,9 @@ PROJECT_TYPE_IMPORT = {
     "论文和设计": "thesis_program",
 }
 
-# 订单导出列：管理员在“代理价”后多出“真实价/毛利”两列。
-ORDER_EXPORT_HEADERS = ["单号", "标题", "品质", "状态", "项目类型", "代理", "负责人", "代理价"]
-ORDER_OWNER_HEADERS = ["真实价", "毛利"]
+# 保留历史列顺序。写手只导出写手价，管理员另有成交价和毛利。
+ORDER_EXPORT_HEADERS = ["单号", "标题", "品质", "状态", "项目类型", "代理", "负责人", "写手价"]
+ORDER_OWNER_HEADERS = ["成交价", "毛利"]
 ORDER_EXPORT_TAIL_HEADERS = ["下单时间", "完成时间", "期限"]
 
 CUSTOMER_EXPORT_HEADERS = ["客户名称", "联系方式", "学校专业", "来源渠道", "备注", "归属用户", "创建时间"]
@@ -75,6 +75,7 @@ CUSTOMER_EXPORT_HEADERS = ["客户名称", "联系方式", "学校专业", "来�
 ORDER_IMPORT_ALIASES = {
     "品质": "品质代码",
     "代理": "代理用户名",
+    "真实价": "成交价",
     # 旧模板的“工种”列直接当作项目类型解析（值兼容见 PROJECT_TYPE_IMPORT）
     "工种": "项目类型",
 }
@@ -87,7 +88,7 @@ CUSTOMER_IMPORT_ALIASES = {
 }
 
 ORDER_IMPORT_HEADERS = [
-    "单号", "标题", "品质代码", "代理用户名", "项目类型", "期限", "技术栈", "客户信息", "备注", "真实价",
+    "单号", "标题", "品质代码", "代理用户名", "项目类型", "期限", "技术栈", "客户信息", "备注", "成交价",
 ]
 CUSTOMER_IMPORT_HEADERS = ["客户名称", "联系方式", "学校专业", "来源渠道", "备注", "归属用户"]
 
@@ -191,7 +192,7 @@ def _check_money(amount: Decimal, *, field: str, maximum: Decimal) -> Decimal:
 
 
 def order_export_headers(include_owner: bool) -> list[str]:
-    """导出表头；include_owner（管理员）时插入真实价与毛利。"""
+    """管理员额外导出成交价与毛利。"""
     if include_owner:
         return ORDER_EXPORT_HEADERS + ORDER_OWNER_HEADERS + ORDER_EXPORT_TAIL_HEADERS
     return ORDER_EXPORT_HEADERS + ORDER_EXPORT_TAIL_HEADERS

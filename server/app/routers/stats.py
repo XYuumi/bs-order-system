@@ -380,7 +380,7 @@ def ai_report(
 
     summary = f"""统计周期：近 {days} 天（{lo.strftime('%Y-%m-%d')} ~ {now.strftime('%Y-%m-%d')}）
 - 新增订单：{len(new_orders)} 单（上期 {prev_new} 单，环比 {_delta(len(new_orders), prev_new)}）
-- 已结单：{len(closed_orders)} 单；确认收入（真实价）：¥{round(income, 2)}（上期 ¥{round(prev_income, 2)}，环比 {_delta(income, prev_income)}）
+- 已结单 {len(closed_orders)} 单，确认收入（成交价）¥{round(income, 2)}（上期 ¥{round(prev_income, 2)}，环比 {_delta(income, prev_income)}）
 - 新单当前状态分布：{('、'.join(f'{STATUS_CN_MAP.get(k, k)} {v}' for k, v in status_now.items())) or '无'}
 - 新单项目类型分布：{('、'.join(f'{k} {v}' for k, v in cat_counts.items())) or '无'}
 - 来源代理 Top：{('、'.join(f'{n} {c} 单' for n, c in top_agents)) or '无（全部自接）'}

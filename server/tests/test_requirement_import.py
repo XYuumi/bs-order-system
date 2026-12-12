@@ -114,6 +114,36 @@ def test_scan_finds_all_nine_chapters():
     assert is_nine_chapter_text(NINE_CHAPTER_TEXT)
 
 
+def test_user_analysis_heading_in_upload_and_rule_parser(admin_client, order_factory):
+    from app.services.docgen.parse import parse_source_text
+
+    text = re.sub(r"^([一二三四五六七八九])、", r"第\1章 ", NINE_CHAPTER_TEXT, flags=re.M)
+    text = text.replace("第三章 角色定义\n读者", "第三章 用户分析\n读者：借书")
+    parsed = parse_source_text("图书借阅管理系统", text)
+    assert parsed.parser == "rules"
+    assert parsed.coverage == 1.0
+    order = order_factory("用户分析测试")
+    upload = admin_client.post(
+        f"/api/orders/{order['id']}/requirement/upload",
+        files={"file": ("roles.txt", text.encode(), "text/plain")},
+    )
+    assert upload.status_code == 200, upload.text
+    for doc in (parsed.document, upload.json()["document"]):
+        ch = doc["chapters"]
+        assert len(ch["scope"]["items"]) == 2
+        assert [role["name"] for role in ch["roles"]["roles"]] == ["读者", "图书管理员"]
+        assert ch["roles"]["roles"][0]["points"][0] == "借书"
+        assert len(ch["scenarios"]["items"]) == 3
+
+
+def test_role_heading_alias_does_not_swallow_feature_titles():
+    mixed = NINE_CHAPTER_TEXT.replace("三、角色定义", "第三章 用户分析")
+    assert [key for _, key in scan_chapters(mixed.splitlines()).headings] == CHAPTER_ORDER
+    for label in ("用户分析功能", "用户需求分析"):
+        lines = ["## 第一章 项目目标", "## 第二章 用户分析", "管理员：管理用户", "## 第三章 " + label]
+        assert [key for _, key in scan_chapters(lines).headings] == ["goal", "roles", "functions"]
+
+
 def test_import_places_content_in_the_right_chapter():
     doc = text_to_doc("图书借阅管理系统", NINE_CHAPTER_TEXT)
     assert doc is not None

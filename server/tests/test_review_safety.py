@@ -25,6 +25,25 @@ def test_demo_rejects_non_demo_db(db):
         demo_data._require_demo_db(db)
 
 
+def test_backfill_logs_only_real_changes(monkeypatch, caplog):
+    from sqlalchemy import create_engine, text
+    from app.services import schema_upgrade
+
+    # 用独立的历史数据样本验证回填，不依赖其他测试创建的订单。
+    monkeypatch.setattr(schema_upgrade, "_UPGRADES", [("测试回填", schema_upgrade._backfill_project_type)])
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE orders (category TEXT, project_type TEXT)"))
+        conn.execute(text("INSERT INTO orders VALUES ('code', NULL), ('thesis', 'thesis_program')"))
+    schema_upgrade.ensure_columns(engine)
+    assert "测试回填，影响 1 行" in caplog.text
+    with engine.connect() as conn:
+        assert conn.scalars(text("SELECT project_type FROM orders ORDER BY category")).all() == ["program", "thesis_program"]
+    caplog.clear()
+    schema_upgrade.ensure_columns(engine)
+    assert "测试回填" not in caplog.text
+
+
 def test_restore_no_arguments_is_read_only(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(backup_svc, "BACKUP_DIR", tmp_path)
     monkeypatch.setattr(restore_backup, "BACKUP_DIR", tmp_path)

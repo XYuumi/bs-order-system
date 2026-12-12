@@ -36,10 +36,19 @@ CATEGORY_RE = re.compile(r"^[a-z]{2,10}$")
 UUID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
+def _resolve_upload_path(path: Path) -> Path:
+    resolved = path.resolve()
+    # Windows 并发创建父目录时，第一次解析可能暂时带上扩展路径前缀。
+    # 重读一次真实路径，仍由调用方逐项检查根目录和链接，不能直接剥掉前缀放行。
+    if resolved.drive.startswith("\\\\?\\") and not path.drive.startswith("\\\\?\\"):
+        return path.resolve()
+    return resolved
+
+
 def _guard_path(candidate: Path) -> Path:
     """读、写及删除均不能沿链接访问另一订单的文件。"""
-    root = UPLOAD_DIR.resolve()
-    full = candidate.resolve()
+    root = _resolve_upload_path(UPLOAD_DIR)
+    full = _resolve_upload_path(candidate)
     if full != candidate.absolute() or full == root or not full.is_relative_to(root):
         raise HTTPException(status_code=400, detail="非法的存储路径(越界)")
     return full
@@ -338,8 +347,8 @@ def chunk_root(upload_id: str) -> Path:
     """分片写入、合并和过期清理均只可访问 .chunks 下的实际会话目录。"""
     if not UUID_RE.fullmatch(upload_id or ""):
         raise HTTPException(status_code=400, detail="非法的上传会话")
-    root = UPLOAD_DIR.resolve() / ".chunks" / upload_id
-    if root.resolve() != root:
+    root = _resolve_upload_path(UPLOAD_DIR) / ".chunks" / upload_id
+    if _resolve_upload_path(root) != root:
         raise HTTPException(status_code=400, detail="非法的上传会话路径")
     return root
 

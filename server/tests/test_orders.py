@@ -88,6 +88,20 @@ def test_export_csv_escapes_formula(admin_client, order_factory):
     assert "'=2+2" in resp.text
 
 
+def test_order_ranges_match_across_list_and_exports(admin_client, order_factory):
+    order = order_factory("日期区间测试")
+    day = order["created_at"][:10]
+    for url in ("/api/orders", "/api/orders/export", "/api/excel/orders/export", "/api/logs"):
+        invalid = admin_client.get(url, params={"date_from": "2026-03-02", "date_to": "2026-03-01"})
+        assert invalid.status_code == 400
+        assert invalid.json()["detail"] == "开始日期不能晚于结束日期"
+        assert admin_client.get(url, params={"date_to": "9999-12-31"}).status_code == 200
+
+    same_day = admin_client.get("/api/orders/export", params={"date_from": day, "date_to": day})
+    assert same_day.status_code == 200
+    assert order["id"] in same_day.text
+
+
 def test_trash_and_restore(admin_client, order_factory):
     order = order_factory("回收站测试")
     oid = order["id"]

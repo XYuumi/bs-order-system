@@ -145,9 +145,9 @@ def test_export_orders_admin_and_staff_columns(admin_client, staff_client, order
     assert row[index["状态"]] == "待开始"
     assert row[index["项目类型"]] == "纯程序设计"
     assert row[index["代理"]] == "自接"
-    assert isinstance(row[index["代理价"]], (int, float))
-    assert isinstance(row[index["真实价"]], (int, float))
-    assert row[index["毛利"]] == pytest.approx(row[index["真实价"]] - row[index["代理价"]], abs=0.01)
+    assert row[index["写手价"]] == order["agent_price"]
+    assert row[index["成交价"]] == order["owner_price"]
+    assert row[index["毛利"]] == pytest.approx(row[index["成交价"]] - row[index["写手价"]], abs=0.01)
     assert row[index["下单时间"]]
 
     staff_resp = staff_client.get("/api/excel/orders/export")
@@ -155,7 +155,8 @@ def test_export_orders_admin_and_staff_columns(admin_client, staff_client, order
     staff_rows = _sheet(staff_resp.content)
     staff_headers = [str(value) for value in staff_rows[0]]
     assert staff_headers == excel_io.order_export_headers(include_owner=False)
-    assert "真实价" not in staff_headers
+    assert "成交价" not in staff_headers
+    assert "写手价" in staff_headers
     assert "毛利" not in staff_headers
     assert _find(staff_rows, "单号", order_id)
 
@@ -243,7 +244,7 @@ def test_import_orders_dry_run_validates_rows(admin_client, db):
     assert "代理用户名" in errors[5]
     assert "期限" in errors[6]
     assert "项目类型" in errors[7]
-    assert "真实价" in errors[8]
+    assert "成交价" in errors[8]
     assert body["preview_truncated"] is False
     assert [item["row"] for item in body["preview"]] == [2, 9]
 
@@ -262,6 +263,20 @@ def test_import_orders_dry_run_validates_rows(admin_client, db):
 
     _fresh(db)
     assert db.query(Order).filter(Order.title.in_([title_ok, title_ok_second])).count() == 0
+
+
+def test_order_import_price_headers(admin_client, staff_client):
+    for name in ("成交价", "真实价"):
+        content = _xlsx(["标题", "品质", name, "写手价"], [["价格兼容测试", "白色", 882.55, 90]])
+        admin = _import_orders(admin_client, content, dry_run=1)
+        assert admin.json()["preview"][0]["owner_price"] == 882.55
+        staff = _import_orders(staff_client, content, dry_run=1)
+        assert staff.json()["preview"][0]["owner_price"] is None
+
+    ambiguous = _xlsx(["标题", "品质", "真实价", "成交价"], [["重复金额", "白色", 100, 200]])
+    resp = _import_orders(admin_client, ambiguous)
+    assert resp.status_code == 400
+    assert "成交价列重复" in resp.json()["detail"]
 
 
 def test_import_orders_creates_rows(admin_client, db):
