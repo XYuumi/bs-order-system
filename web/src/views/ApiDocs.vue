@@ -284,7 +284,7 @@ const endpoints = computed(() => [
   -d '{"chapters":{"goal":{"heading":"一、项目目标","paragraphs":["新的目标描述…"]}},"remark":"调整项目目标"}'`,
   },
   {
-    method: 'POST', path: '/api/v1/orders/{id}/requirement/upload', desc: '上传需求书整体替换（大改后回传 / 不走 AI 自行撰写；支持九章 JSON、docx、txt/md）',
+    method: 'POST', path: '/api/v1/orders/{id}/requirement/upload', desc: '上传需求书整体替换，使用本地解析。技术栈留空时从文档回填，检测到冲突时保留已填值并返回 tech_stack_warning。',
     params: [
       { name: 'id', in: 'path', required: true, desc: '单号' },
       { name: 'file', in: 'formData', required: true, desc: 'multipart 文件字段：.json（九章结构，建议先 GET 修改再传）/ .docx / .txt / .md' },

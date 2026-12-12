@@ -609,6 +609,27 @@ def _as_table(v) -> list[list[str]]:
     return rows
 
 
+def _extra_blocks(value) -> list[dict]:
+    """第八章项目结构之后的附表、标题与段落，保持输入顺序与空单元格。"""
+    blocks = []
+    for block in value if isinstance(value, list) else []:
+        if not isinstance(block, dict):
+            continue
+        for key in ("label", "text"):
+            if isinstance(block.get(key), str) and block[key].strip():
+                blocks.append({key: block[key].strip()})
+                break
+        else:
+            headers = block.get("headers")
+            rows = block.get("rows")
+            if isinstance(headers, list) and headers and isinstance(rows, list):
+                blocks.append({
+                    "headers": [str(cell).strip() for cell in headers],
+                    "rows": [[str(cell).strip() for cell in row] for row in rows if isinstance(row, list)],
+                })
+    return blocks
+
+
 def _intro(src: dict, fallback: str) -> str:
     """章节总述：文档带 intro 键就按文档来（显式留空也保持留空），没有这个键才用模板句。"""
     value = src.get("intro")
@@ -714,12 +735,16 @@ def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -
             if not isinstance(g.get("modules"), list):
                 continue
             for m in g["modules"]:
-                if isinstance(m, dict) and str(m.get("name") or "").strip():
+                if not isinstance(m, dict):
+                    continue
+                name = str(m.get("name") or "").strip()
+                if name or m.get("inline") is True:
                     note = str(m.get("note") or "").strip()
                     modules.append({
-                        "name": str(m["name"]).strip(),
+                        "name": name or str(g["name"]).strip(),
                         "points": _as_str_list(m.get("points")),
                         **({"note": note} if note else {}),
+                        **({"inline": True} if m.get("inline") is True else {}),
                     })
             if modules:
                 groups.append({"name": str(g["name"]).strip(), "modules": modules})
@@ -760,6 +785,13 @@ def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -
         "structure": structure or ([] if stack else fb_tech["structure"]),
     }
 
+    if isinstance(src.get("stack_headers"), list) and src["stack_headers"]:
+        chapters["tech"]["stack_headers"] = [str(cell).strip() for cell in src["stack_headers"]]
+    if isinstance(src.get("stack_heading"), str) and src["stack_heading"].strip():
+        chapters["tech"]["stack_heading"] = src["stack_heading"].strip()
+    if extra := _extra_blocks(src.get("extra_blocks")):
+        chapters["tech"]["extra_blocks"] = extra
+
     # 九、数据库设计
     src = merged("database")
     tables = []
@@ -767,13 +799,25 @@ def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -
         for t in src["tables"]:
             if isinstance(t, dict) and str(t.get("name") or "").strip():
                 cols = _as_table(t.get("columns"))
-                if cols:
-                    tables.append({"name": str(t["name"]).strip(), "columns": cols})
+                notes = _as_str_list(t.get("notes"))
+                if cols or notes:
+                    table = {"name": str(t["name"]).strip(), "columns": cols}
+                    if notes:
+                        table["notes"] = notes
+                    tables.append(table)
     fb_db = fallback["chapters"]["database"]
     chapters["database"] = {
         "heading": CHAPTER_HEADINGS["database"],
         "intro": _intro(src, fb_db["intro"]),
         "tables": tables or fb_db["tables"],
     }
+
+    if isinstance(src.get("source_heading"), str) and src["source_heading"].strip():
+        chapters["database"]["source_heading"] = src["source_heading"].strip()
+    for key in ("roles", "functions", "data_scope", "tech"):
+        if merged(key).get("numbered") is True:
+            chapters[key]["numbered"] = True
+    if merged("roles").get("plain_headings") is True:
+        chapters["roles"]["plain_headings"] = True
 
     return {"title": document_title, "chapters": chapters, **({"mode": raw["mode"]} if verbatim else {})}

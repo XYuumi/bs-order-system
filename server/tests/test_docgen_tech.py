@@ -76,7 +76,7 @@ def test_normalize_uses_database_intro_when_technology_chapter_is_missing():
     assert doc["chapters"]["database"]["intro"] == "采用 PostgreSQL。"
 
 
-def test_import_round_trip_and_legacy_export_use_neutral_database_heading():
+def test_import_preserves_explicit_database_heading_but_legacy_export_is_neutral():
     title = "档案管理系统"
     raw = (
         f"{title}需求书\n八、技术架构\n系统使用 FastAPI。\n"
@@ -88,6 +88,8 @@ def test_import_round_trip_and_legacy_export_use_neutral_database_heading():
     normalized = normalize_doc(doc, title, "SpringBoot + MySQL")
     assert normalized == doc
 
+    assert "九、数据库设计（PostgreSQL）" in [p.text for p in Document(render_docx(normalized)).paragraphs]
+    del doc["chapters"]["database"]["source_heading"]  # 旧文档没有原始标题
     for heading in (None, "九、数据库设计（MySQL 8.0）"):
         doc["chapters"]["database"]["heading"] = heading
         word_paragraphs = [paragraph.text for paragraph in Document(render_docx(doc)).paragraphs]

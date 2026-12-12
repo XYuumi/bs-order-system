@@ -34,6 +34,7 @@ from ..services.docgen.ai import AIGenerationError, ai_available, generate_by_ai
 from ..services.docgen.extract import MAX_FILE_MB, extract_text
 from ..services.docgen.importer import is_nine_chapter_text
 from ..services.docgen.parse import import_system_document, parse_source_text, parse_upload, system_document
+from ..services.docgen.source_tech import SourceTechnology, fill_source_stack_table, source_technology
 from ..services.oplog import log_op
 from ..services.settings_svc import get_setting
 from ..services.order_svc import (
@@ -81,7 +82,7 @@ def snapshot_requirement(db: Session, order: Order, user, remark: str = "") -> N
 def get_order_or_404(db: Session, order_id: str, *, for_update: bool = False) -> Order:
     query = order_query(db).filter(Order.id == order_id)
     if for_update:
-        query = query.with_for_update()
+        query = query.populate_existing().with_for_update()
     order = query.first()
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
@@ -1391,6 +1392,27 @@ async def read_requirement_file(file: UploadFile) -> tuple[str, str, bool, int]:
     return filename, text, matched or system_document(text) is not None, len(data)
 
 
+def apply_requirement_tech(order: Order, technology: SourceTechnology) -> str | None:
+    """在持有订单锁时回填明确选型，并提示订单和资料中的冲突。"""
+    if not technology.label:
+        return None
+    if not (order.tech_stack or "").strip():
+        order.tech_stack = technology.label
+        return None
+    if technology.conflicts_with(order.tech_stack):
+        return "需求书技术选型与订单已填写的技术栈冲突，已保留订单技术栈，请核对"
+    return None
+
+
+def finish_import_tech(
+    order: Order, document: dict, technology: SourceTechnology, note: str | None, parser: str | None,
+) -> tuple[str | None, str | None]:
+    table_note = ("已从原文明确的技术要求整理第八章选型表"
+                  if parser and fill_source_stack_table(document, parser, technology) else None)
+    warning = apply_requirement_tech(order, technology)
+    return "。".join(part for part in (note, table_note, warning) if part) or None, warning
+
+
 @router.post("/{order_id}/requirement/upload")
 async def upload_requirement(
     order_id: str,
@@ -1411,11 +1433,14 @@ async def upload_requirement(
     rate_limit(request, "req_upload", f"{user.id}:{client_ip(request)}", limit=10, window_seconds=60)
 
     filename, text, _, _ = await read_requirement_file(file)
+    technology = source_technology(text)
+    order = get_order_or_404(db, order_id, for_update=True)
+    ensure_access(order, user)
 
     result = parse_upload(order.title, text)
     document = result.document
     source = "manual"
-    note = result.note
+    note, warning = finish_import_tech(order, document, technology, result.note, result.parser)
 
     # 快照旧版 → 替换
     if order.requirement:
@@ -1430,7 +1455,8 @@ async def upload_requirement(
            entity_type="order", entity_id=order.id,
            detail={"filename": filename[:100], "mode": document.get("mode", ""), "note": note})
     db.commit()
-    return {"ok": True, "note": note, "document": document, "parser": result.parser}
+    return {"ok": True, "note": note, "document": document, "parser": result.parser,
+            **({"tech_stack_warning": warning} if warning else {})}
 
 
 @router.post("/{order_id}/start-production")
@@ -1596,6 +1622,7 @@ async def parse_requirement_file(
         "text": text,
         "format_matched": matched or nine_chapter,
         "is_system_json": matched,
+        "source_tech_stack": source_technology(text).label,
         "ai_ready": ai_available(db),  # 建单页据此提示「解析原文」能否用 AI 辅助归类
         "max_mb": MAX_FILE_MB,
         "message": message,
@@ -1654,6 +1681,7 @@ def generate_requirement(
                f"{user.id}:{client_ip(request)}", limit=5, window_seconds=60)
     note = parser = None
     source = "manual"
+    technology = source_technology(order.source_requirement) if action != "template" else None
     if action == "import":
         document = import_system_document(order.title, system_document(order.source_requirement))
         note = "已直接导入系统九章 JSON，未合并额外要点"
@@ -1665,6 +1693,12 @@ def generate_requirement(
         if parser == "raw" and order.requirement:
             raise HTTPException(status_code=409, detail="未能完整解析，已保留现有需求书。请核对原文后重试")
     elif action == "generate" and ai_available(db):
+        if not technology.label:
+            technology = source_technology(order.requirement_notes)
+        if technology.conflicts_with(order.tech_stack):
+            raise HTTPException(
+                status_code=409, detail="客户资料的技术选型与订单已填写的技术栈冲突，请核对后重试",
+            )
         ensure_ai_quota(db, user.id)
         try:
             document = generate_by_ai(
@@ -1688,10 +1722,11 @@ def generate_requirement(
     if not order or _generation_inputs(order) != before:
         raise HTTPException(status_code=409, detail="生成期间订单或需求书已变化，请刷新后重试")
     ensure_access(order, user)
-    if source == "ai" and not (order.tech_stack or "").strip():
-        label = docgen.tech_label_from_doc(document)
-        if label:
-            order.tech_stack = label
+    warning = None
+    if source != "template" and technology and technology.label:
+        note, warning = finish_import_tech(order, document, technology, note, parser)
+    elif source == "ai" and not (order.tech_stack or "").strip():
+        order.tech_stack = docgen.tech_label_from_doc(document)
 
     snapshot_requirement(db, order, user, remark="重新生成前")
     order.requirement = json.dumps(document, ensure_ascii=False)
@@ -1706,7 +1741,8 @@ def generate_requirement(
     from ..services.notify_svc import notify_requirement_updated
     notify_requirement_updated(db, order, user.id, "生成" if source != "manual" else "更新")
     db.commit()
-    return {"source": source, "note": note, "document": document, **({"parser": parser} if parser else {})}
+    return {"source": source, "note": note, "document": document,
+            **({"parser": parser} if parser else {}), **({"tech_stack_warning": warning} if warning else {})}
 
 
 @router.put("/{order_id}/requirement")

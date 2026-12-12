@@ -275,8 +275,8 @@
                   <div class="empty-sub">输入题目后一键生成，可在网页中编辑并导出 Word（格式统一）</div>
                   <div class="empty-sub src-hint">
                     <Icon icon="ri:file-paper-2-line" />
-                    <span v-if="systemImport">系统九章 JSON 将直接导入，不调用 AI，也不合并补充要点。</span>
-                    <span v-else-if="directApply">优先按原文整理。{{ aiReady ? '必要时由 AI 辅助归类。' : '无法整理时保留原文。' }}不合并补充要点，不回填技术栈。</span>
+                    <span v-if="systemImport">系统九章 JSON 将直接导入，不调用 AI，也不合并补充要点。技术栈留空时从文档回填。</span>
+                    <span v-else-if="directApply">优先按原文整理。{{ aiReady ? '必要时由 AI 辅助归类。' : '无法整理时保留原文。' }}补充要点单独保留。技术栈留空时从原文回填。</span>
                     <span v-else-if="!aiReady">AI 未配置。纯模板仅使用题目和技术栈，不读取原始文档或补充要点。</span>
                     <span v-else>AI 将根据题目{{ hasSourceMaterial ? '与' + sourceMaterialText : '' }}起草需求书。{{ order.tech_stack ? '请核对正文与已填偏好是否一致。' : '技术栈留空时，将尝试从第八章回填。' }}</span>
                   </div>
@@ -303,7 +303,7 @@
                   <span class="text-2">更新于 {{ fmt(order.requirement_updated_at) }}</span>
                   <span
                     v-if="auth.isStaffView && hasSourceMaterial"
-                    class="src-badge" :title="systemImport ? '直接导入九章 JSON，不合并额外要点' : directApply ? '按原文整理，不合并额外要点或回填技术栈' : !aiReady ? '纯模板不使用原始资料' : `重新生成将基于${sourceMaterialText}`"
+                    class="src-badge" :title="systemImport ? '直接导入九章 JSON，不合并额外要点' : directApply ? '按原文整理，技术栈留空时从文档回填' : !aiReady ? '纯模板不使用原始资料' : `重新生成将基于${sourceMaterialText}`"
                   ><Icon icon="ri:file-paper-2-line" /> 原始需求</span>
                   <div class="doc-btns">
                     <el-button size="small" type="primary" @click="downloadDoc">
@@ -1119,7 +1119,8 @@ async function generate(mode) {
     const requestMode = mode === 'auto' && !directApply.value && !systemImport.value ? 'ai' : mode
     const data = await http.post(`/orders/${orderId.value}/requirement/generate`, { mode: requestMode }, { timeout: 300000 })
     if (seq !== loadSeq) return
-    if (data.source === 'ai') ElMessage.success('AI 生成完成，可在线编辑或直接下载')
+    if (data.tech_stack_warning) ElMessage.warning({ message: data.note, duration: 9000, showClose: true })
+    else if (data.source === 'ai') ElMessage.success('AI 生成完成，可在线编辑或直接下载')
     else if (data.parser === 'raw') {
       // 没能解析成九章：说明原因（未配置 AI / AI 失败），停留久一些让用户看清
       ElMessage.warning({ message: data.note, duration: 9000, showClose: true })
@@ -1576,7 +1577,7 @@ function uploadReplaceRequirement() {
     try {
       const res = await http.post(`/orders/${orderId.value}/requirement/upload`, fd, { timeout: 120000 })
       if (seq !== loadSeq) return
-      if (res.parser === 'raw') ElMessage.warning(res.note)
+      if (res.parser === 'raw' || res.tech_stack_warning) ElMessage.warning({ message: res.note, duration: 9000, showClose: true })
       else ElMessage.success(res.note || '需求书已替换')
       reload()
     } catch (err) {
@@ -1779,6 +1780,7 @@ function pickSourceFile() {
       const res = await http.post('/orders/parse-requirement-file', fd, { timeout: 120000 })
       if (baseline !== editBaseline || !editVisible.value) return
       editForm.source_requirement = res.text || ''
+      if (res.format_matched || !res.ai_ready) editForm.source_apply_mode = 'direct'
       ElMessage.success(`已解析 ${file.name}（${res.chars || 0}字），保存后生效`)
     } catch (err) {
       ElMessage.error('解析失败：' + (err?.response?.data?.detail || '请检查文件格式'))

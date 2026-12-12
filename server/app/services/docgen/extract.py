@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from pathlib import Path
 
 from .template import CHAPTER_ORDER
@@ -77,10 +78,16 @@ def _docx_text(stream) -> str:
         if child.tag == qn("w:p"):
             text = Paragraph(child, doc).text.strip()
             if text:
+                # 封面常用软换行把“需求书”居中放到下一行，仍然是同一标题。
+                if not parts and re.fullmatch(r"[^\n]+\n\s*需求书", text):
+                    text = text.splitlines()[0].rstrip() + "需求书"
                 parts.append(text)
         elif child.tag == qn("w:tbl"):
             md = _table_to_markdown(Table(child, doc))
             if md:
+                # 连续两张 Word 表需要块间空行，否则后一张的表头会被当作数据行。
+                if parts and parts[-1].endswith("|"):
+                    parts.append("")
                 parts.append(md)
     return "\n".join(parts)
 

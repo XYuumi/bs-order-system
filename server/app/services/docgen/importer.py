@@ -441,15 +441,81 @@ def _inline_function(ch: dict, line: str) -> dict | None:
     return module
 
 
+def _cover_lines(lines: list[str]) -> set[int]:
+    """只认开头的标题。兼容旧版已保存的两行封面，不跳过正文里的「需求书」。"""
+    present = (i for i, line in enumerate(lines) if line.strip())
+    first = next(present, None)
+    if first is None:
+        return set()
+    name = lines[first].strip()
+    if name.startswith("|") or _chapter_candidate(name):
+        return set()
+    if name.endswith("需求书") and not re.search(r"[。！？；]", name):
+        return {first}
+    second = next(present, None)
+    if second is not None and lines[second].strip() == "需求书":
+        third = next(present, None)
+        if third is not None and _chapter_candidate(lines[third]) and not re.search(r"[。！？；]", name):
+            return {first, second}
+    return set()
+
+
+def _record_numbering(ch: dict, key: str | None, line: str) -> None:
+    if key in ("roles", "functions", "data_scope", "tech") and re.match(r"^\d{1,2}[.．、](?!\d)", line):
+        ch[key]["numbered"] = True
+
+
+def _function_point(ch: dict, module: dict | None, raw: str, item: str) -> dict:
+    if module is None:
+        if ch["functions"]["groups"] and _BULLET.match(raw):
+            # 例如「5.4 非功能需求」下直接列出「1. 安全性：…」，没有 5.4.1。
+            module = _default_module(ch)
+            module["inline"] = True
+        elif parts := _name_def(item):
+            module = _new_module(ch, parts[0])
+            item = parts[1]
+        else:
+            module = _default_module(ch)
+    module["points"].append(item)
+    return module
+
+
+def _database_line(ch: dict, table_name: str | None, raw: str) -> None:
+    tables = ch["database"]["tables"]
+    if tables and not table_name:
+        tables[-1].setdefault("notes", []).append(raw)
+    else:
+        _add_intro(ch, "database", raw)
+
+
+def _tech_section(tech: dict, raw: str) -> bool:
+    if re.match(r"^8\.(?:[3-9]|[1-9]\d+)(?!\d)", raw):
+        tech.setdefault("extra_blocks", []).append({"label": raw})
+    elif tech.get("extra_blocks"):
+        tech["extra_blocks"].append({"text": raw})
+    elif _TECH_SECTION.match(raw):
+        if raw.startswith("8.1"):
+            tech["stack_heading"] = raw
+    else:
+        return False
+    return True
+
+
 def _place_table(ch: dict, cur: str | None, rows: list[list[str]], table_name: str | None = None,
-                 *, module: dict | None = None, guess: bool = True) -> str | None:
+                 *, module: dict | None = None, guess: bool = True, headers: list[str] | None = None) -> str | None:
     """表格块归位；返回用掉的数据库表名（没建成数据库表则为 None）。
 
     guess=True 时还会按内容猜表格类型（所在章节不明确、或 AI 没给标签的表格）；
     guess=False 时只按 cur 指定的类型归位。
     """
-    if cur == "tech" and not ch["tech"]["stack_table"]:
-        ch["tech"]["stack_table"] = rows
+    if cur == "tech":
+        tech = ch["tech"]
+        if tech["stack_table"] or tech.get("extra_blocks"):
+            tech.setdefault("extra_blocks", []).append({"headers": headers or [], "rows": rows})
+        else:
+            tech["stack_table"] = rows
+            if headers:
+                tech["stack_headers"] = headers
     elif cur == "database" or (guess and _looks_like_db_table(rows)):
         if not table_name:
             # 没有前置子标题时，只有表头本身像表名才拿来当表名（「字段名」这类通用表头不行）
@@ -513,7 +579,7 @@ def text_to_doc(title: str, text: str) -> dict | None:
     cur_module: dict | None = None  # functions 当前模块
     cur_role: dict | None = None    # roles 当前角色
     db_table_name: str | None = None  # database 最近一个子标题（表名）
-    first_content = True
+    cover = _cover_lines(lines)
     i, n = 0, len(lines)
 
     while i < n:
@@ -522,9 +588,6 @@ def text_to_doc(title: str, text: str) -> dict | None:
         if not stripped:
             i += 1
             continue
-        is_first = first_content  # 文档自身的标题只可能是全文第一个有效行
-        first_content = False
-
         # Markdown 表格块
         if stripped.startswith("|"):
             block = [line]
@@ -534,7 +597,7 @@ def text_to_doc(title: str, text: str) -> dict | None:
                 j += 1
             rows = _parse_md_table(block)
             if rows:
-                if _place_table(ch, cur, rows, db_table_name,
+                if _place_table(ch, cur, rows, db_table_name, headers=_split_md_row(block[0]),
                                 module=(cur_module or _default_module(ch)) if cur == "functions" else None):
                     db_table_name = None  # 表名用掉，下一张表重新取
                 i = j
@@ -545,15 +608,17 @@ def text_to_doc(title: str, text: str) -> dict | None:
         key = chapter_at.get(i)
         if key:
             cur = key
+            if key == "database" and stripped != ch[key]["heading"]:
+                ch[key]["source_heading"] = stripped
             cur_module = None
             cur_role = None
             i += 1
             continue
 
-        # 文档自身标题（首个有效行且含「需求书」）不进正文
-        if is_first and "需求书" in stripped and len(stripped) <= 40:
+        if i in cover or (cur == "tech" and _tech_section(ch["tech"], stripped)):
             i += 1
             continue
+        _record_numbering(ch, cur, stripped)
 
         # 说明可能长于标题的字数限制，先按完整行处理。
         if cur == "functions" and (inline := _inline_function(ch, stripped)):
@@ -563,7 +628,7 @@ def text_to_doc(title: str, text: str) -> dict | None:
 
         # 子级标题 → functions 分组/模块 / roles 角色 / database 表名
         sub = _is_sub_heading(stripped)
-        if sub:
+        if sub and cur not in (None, "tech"):
             if cur == "functions":
                 # 二级编号（5.1）→ 新分组；三级编号（5.1.1）→ 新模块
                 group = _is_group_heading(stripped)
@@ -600,6 +665,7 @@ def text_to_doc(title: str, text: str) -> dict | None:
                 cur_role["points"].append(role_def[1])  # 同一角色的又一条定义
             elif len(stripped) <= 8 and not _BULLET.match(stripped) and not _name_def(stripped):
                 # 先拆「读者：借书」等短定义，再处理单独成行的角色名。
+                ch["roles"]["plain_headings"] = True
                 cur_role = {"name": stripped, "points": []}
                 ch["roles"]["roles"].append(cur_role)
             elif cur_role is not None:
@@ -608,17 +674,11 @@ def text_to_doc(title: str, text: str) -> dict | None:
                 cur_role = {"name": item, "points": []}
                 ch["roles"]["roles"].append(cur_role)
         elif cur == "functions":
-            name_desc = _name_def(item)
-            if cur_module is None and name_desc:
-                cur_module = _new_module(ch, name_desc[0])  # 「名称：说明」各成一模块
-                cur_module["points"].append(name_desc[1])
-            else:
-                cur_module = cur_module or _default_module(ch)
-                cur_module["points"].append(item)
+            cur_module = _function_point(ch, cur_module, stripped, item)
         elif cur == "tech":
             _tech_line(ch, item)
         elif cur == "database":
-            _add_intro(ch, "database", item)
+            _database_line(ch, db_table_name, stripped)
         i += 1
 
     _keep_standalone_functions(ch)
@@ -702,7 +762,7 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
     cur_module: dict | None = None
     cur_item = "goal"                # 最近一条内容型标签：漏标的行沿用
     db_table_name: str | None = None
-    first_content = True
+    cover = _cover_lines(lines)
 
     for block in iter_blocks(lines):
         label = labels.get(block.no)
@@ -725,7 +785,7 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
             elif kind in (None, "items"):
                 if kind is None and (db_table_name or cur_item == "database.intro" or _looks_like_db_table(rows)):
                     target = "database"  # 没给标签：在数据库章节里，或内容像表结构
-                elif kind is None and cur_item == "tech.intro":
+                elif cur_item == "tech.intro":
                     target = "tech"
                 elif kind is None and cur_item == "roles.point":
                     target = "roles"
@@ -741,17 +801,18 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
                 if _place_table(ch, "database", rows, db_table_name, guess=False):
                     db_table_name = None
             else:
-                _place_table(ch, target, rows, guess=False)
+                _place_table(ch, target, rows, guess=False, headers=_split_md_row(lines[block.start]))
             continue
 
         raw = lines[block.start].strip()
-        is_first = first_content
-        first_content = False
-        if is_first and "需求书" in raw and len(raw) <= 40:
-            continue  # 文档自身的标题不进正文
+        if block.start in cover:
+            continue
+        in_tech = cur_item == "tech.intro" and label in (None, "heading", "tech.intro", "tech.structure")
+        if _TECH_SECTION.match(raw) or (in_tech and not _chapter_candidate(raw)):
+            if _tech_section(ch["tech"], raw):
+                cur_item = "tech.intro"
+                continue
         if block.start in skipped:
-            if _TECH_SECTION.match(raw):
-                cur_item = "tech.intro"  # 小节标题不进正文，但它表明后面是技术架构的内容
             continue
         if label == "skip" and _is_noise(raw):
             continue
@@ -760,6 +821,7 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
         if label is None:
             label = cur_item
 
+        _record_numbering(ch, label.split(".")[0], raw)
         item = _BULLET.sub("", raw)
         if label in _ITEM_CHAPTERS or label == "goal":
             cur_item = label
@@ -796,19 +858,13 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
             cur_item = "functions.point"
         elif label == "functions.point":
             cur_item = label
-            name_desc = _name_def(item)
-            if cur_module is None and name_desc:
-                cur_module = _new_module(ch, name_desc[0])  # 还没有模块就遇到「名称：说明」：它自成一个模块
-                cur_module["points"].append(name_desc[1])
-            else:
-                cur_module = cur_module or _default_module(ch)
-                cur_module["points"].append(item)
+            cur_module = _function_point(ch, cur_module, raw, item)
         elif label in ("tech.intro", "tech.structure"):
             cur_item = "tech.intro"  # 技术章节里漏标的行：像目录的进项目结构，其余进总述
             _tech_line(ch, _BULLET.sub("", raw))
         elif label == "database.intro":
             cur_item = label
-            _add_intro(ch, "database", _BULLET.sub("", raw))
+            _database_line(ch, db_table_name, raw)
         elif label == "database.table":
             cur_item = "database.intro"  # 表标题之后漏标的文字行多半是该表的说明
             db_table_name = _table_name(raw)
@@ -822,7 +878,12 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
 
 def _doc_strings(obj) -> list[str]:
     if isinstance(obj, dict):
-        return [s for k, v in obj.items() if k not in {"heading", "mode", "title"} for s in _doc_strings(v)]
+        if isinstance(obj.get("label"), str):
+            # 对照表等附加小节保存完整编号，校验短标题时仍按无编号的正文匹配。
+            return [_heading_text(obj["label"])]
+        return [s for k, v in obj.items()
+                if k not in {"heading", "mode", "title", "source_heading", "stack_heading", "headers", "stack_headers"}
+                for s in _doc_strings(v)]
     if isinstance(obj, list):
         return [s for v in obj for s in _doc_strings(v)]
     return [obj] if isinstance(obj, str) else []
@@ -865,7 +926,7 @@ def text_coverage(text: str, doc: dict | None, *, skip_lines: frozenset[int] | s
     short_cells = {cell for value in values for cell in value.split("；") if 0 < len(cell) <= 2}
     total = covered = 0
     missing: list[str] = []
-    first_content = True
+    cover = _cover_lines(lines)
     i, n = 0, len(lines)
     while i < n:
         stripped = lines[i].strip()
@@ -889,10 +950,7 @@ def text_coverage(text: str, doc: dict | None, *, skip_lines: frozenset[int] | s
                             missing.append(f"表格单元格：{cell}")
                 i = j
                 continue
-        is_first = first_content
-        first_content = False
-        if i not in heading_lines and not _TECH_SECTION.match(stripped) and not _is_noise(stripped) \
-                and not (is_first and "需求书" in stripped and len(stripped) <= 40):
+        if i not in heading_lines and i not in cover and not _TECH_SECTION.match(stripped) and not _is_noise(stripped):
             # 与解析端一致：去掉行首的列点 / 编号（子标题的编号在解析后由标题文字表达）
             item = _squash(_SUB_NUM.sub("", _SUB_NUM_3.sub("", _BULLET.sub("", stripped))))
             if item:
