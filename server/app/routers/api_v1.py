@@ -1,4 +1,4 @@
-"""开放 API v1：X-API-Key 认证。代理只见自己订单与代理价；写手可拉全部订单、回传状态、上传交付物。"""
+"""开放 API v1：X-API-Key 认证。代理只见自己订单与成交价；写手可拉全部订单、回传状态、上传交付物。"""
 from __future__ import annotations
 
 import json
@@ -13,7 +13,6 @@ from sqlalchemy.orm import Session, selectinload
 
 from ..database import get_db
 from ..deps import api_key_user
-from ..constants import SOURCE_REQUIREMENT_MAX_CHARS
 from ..models import Order, OrderFile, Quality, User
 from ..ratelimit import rate_limit
 from ..services import docgen
@@ -63,7 +62,7 @@ def list_qualities(request: Request, user: User = Depends(api_key_user), db: Ses
     return {"qualities": [quality_view(qc, owner_base, agent_base, user.role) for qc in q.all()]}
 
 
-def _own_order(db: Session, user: User, order_id: str) -> Order:
+def _own_order(db: Session, user: User, order_id: str, *, for_update: bool = False) -> Order:
     """代理只能访问自己的订单；写手（staff）可访问全部订单（拉单制作）。"""
     q = (
         db.query(Order)
@@ -73,6 +72,8 @@ def _own_order(db: Session, user: User, order_id: str) -> Order:
     )
     if user.role == "agent":
         q = q.filter(Order.agent_user_id == user.id)
+    if for_update:
+        q = q.with_for_update()
     order = q.first()
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
@@ -117,7 +118,7 @@ def list_orders(
         kw = f"%{keyword.strip()}%"
         q = q.filter(or_(Order.title.like(kw), Order.id.like(kw)))
     total = q.count()
-    items = q.order_by(Order.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    items = q.order_by(Order.created_at.desc(), Order.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
     return {
         "total": total,
         "page": page,
@@ -136,7 +137,7 @@ def api_create_order(
 ):
     _limit(request, user)
     if user.role not in ("agent", "admin"):
-        raise HTTPException(status_code=403, detail="仅代理/管理员可通过 API 创建订单（写手请使用网页端）")
+        raise HTTPException(status_code=403, detail="仅代理/管理员可通过 API 创建订单")
     effective_type = normalize_project_type(body.project_type, body.category)
     allowed = user_allowed_project_types(user)
     if allowed is not None and effective_type not in allowed:
@@ -169,7 +170,6 @@ def api_create_order(
         notify_order_created,
         order.id, order.title,
         (user.display_name or user.username) if user.role == "agent" else None,
-        float(order.agent_price),
     )
     return {"order": order_view(order, user.role)}
 
@@ -337,26 +337,14 @@ async def api_upload_requirement(
     """
     from datetime import datetime
 
-    from .orders import snapshot_requirement
-    from ..services.docgen.extract import extract_text, is_our_doc
+    from .orders import read_requirement_file, snapshot_requirement
+    from ..services.docgen.extract import is_our_doc
     from ..services.docgen.importer import text_to_doc
 
     _limit(request, user)
     order = _own_order(db, user, order_id)
 
-    data = await file.read()
-    filename = file.filename or ""
-    try:
-        text, _matched = extract_text(filename, data)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    text = (text or "").strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="未能从文件中提取到内容")
-    # 上限与建单/编辑入参一致：超长直接拒绝，不做静默截断
-    if len(text) > SOURCE_REQUIREMENT_MAX_CHARS:
-        raise HTTPException(
-            status_code=400, detail=f"文件内容过长（超过 {SOURCE_REQUIREMENT_MAX_CHARS:,} 字符），请精简或拆分后上传")
+    filename, text, _, _ = await read_requirement_file(file)
 
     document = None
     source = "manual"
@@ -370,12 +358,12 @@ async def api_upload_requirement(
         pass
 
     if document is None:
-        imported = text_to_doc(order.title, text[:20000])
+        imported = text_to_doc(order.title, text)
         if imported is not None:
             document = imported
             note = "已将上传文档解析为九章结构（内容未改写，可逐条编辑）"
         else:
-            document = docgen.build_raw_doc(order.title, text[:20000])
+            document = docgen.build_raw_doc(order.title, text)
             note = "上传文档按原文展示（未识别出章节结构）"
 
     if order.requirement:
@@ -383,7 +371,8 @@ async def api_upload_requirement(
     order.requirement = json.dumps(document, ensure_ascii=False)
     order.requirement_source = source
     order.requirement_updated_at = datetime.now()
-    order.source_requirement = text[:20000]
+    if user.role in ("admin", "staff"):
+        order.source_requirement = text
     log_op(db, "api_requirement_upload", request=request, user=user,
            entity_type="order", entity_id=order.id,
            detail={"filename": filename[:100], "mode": document.get("mode", ""), "note": note})
@@ -411,7 +400,7 @@ def api_update_status(
     _limit(request, user)
     if user.role == "agent":
         raise HTTPException(status_code=403, detail="代理不能通过 API 修改订单状态")
-    order = _own_order(db, user, order_id)
+    order = _own_order(db, user, order_id, for_update=True)
     if not can_change_status(order, user, body.status):
         raise HTTPException(status_code=403, detail="无权把该订单推进到此状态（结单/售后仅管理员）")
     old = order.status
@@ -513,6 +502,12 @@ def download_file(
 ):
     """下载附件（视频支持断点/拖动）。?download=1 强制保存文件，默认视频在线播放。"""
     _limit(request, user)
+    if user.role == "agent":
+        # 下载入口只有文件 ID，也必须按订单详情的代理归属与 API 类型范围校验。
+        record = db.get(OrderFile, file_id)
+        if not record or record.is_deleted:
+            raise HTTPException(status_code=404, detail="文件不存在")
+        _own_order(db, user, record.order_id)
     force = (download or "").strip().lower() in ("1", "true", "yes")
     return download_response(db, file_id=file_id, request=request, user=user,
                              action="api_file_download", force_download=force)

@@ -1,6 +1,6 @@
 """演示数据：生成跨 8 个月的模拟订单/用户/日志，供统计与截图验证。
 
-用法（server 目录）：
+用法（server 目录，仅限已初始化的独立 *_demo 库）：
   .venv/Scripts/python.exe scripts/demo_data.py create   # 生成（密码随机生成并打印）
   .venv/Scripts/python.exe scripts/demo_data.py clean    # 清理演示数据
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import secrets
 import sys
 from datetime import date, datetime, timedelta
@@ -18,6 +19,15 @@ from app.database import SessionLocal  # noqa: E402
 from app.models import OperationLog, Order, OrderFile, OrderSeq, Quality, User  # noqa: E402
 from app.security import gen_api_key, hash_password  # noqa: E402
 from app.services.docgen import build_template_doc  # noqa: E402
+from sqlalchemy import text  # noqa: E402
+
+DEMO_USERS = ("demo_agent_a", "demo_agent_b", "demo_staff_z")
+
+
+def _require_demo_db(db) -> None:
+    name = db.scalar(text("SELECT DATABASE()"))
+    if not name or not name.endswith("_demo"):
+        raise RuntimeError("只允许在独立的 *_demo 演示库中生成或清理，已停止")
 
 random.seed(20261018)
 
@@ -45,9 +55,9 @@ def create() -> int:
     db = SessionLocal()
     demo_pw = secrets.token_urlsafe(9)
     try:
-        if db.query(Order).filter(Order.id.like("demo%")).count() or db.query(User).filter(
-                User.username.like("demo_%")).count():
-            print("已存在演示数据，先执行 clean 再 create")
+        _require_demo_db(db)
+        if db.query(Order).first() or db.query(User).filter(User.username.in_(DEMO_USERS)).first():
+            print("该库已有订单或同名账号，请使用空演示库")
             return 1
 
         pw_hash = hash_password(demo_pw)
@@ -136,18 +146,25 @@ def create() -> int:
 def clean() -> int:
     db = SessionLocal()
     try:
-        demo_orders = db.query(Order).filter(Order.id.like("demo%")).all()
+        _require_demo_db(db)
+        demo_orders = db.query(Order).all()
+        if any(not re.fullmatch(r"demo[0-9]{6}-[0-9]{3}", o.id) or o.title not in TITLES
+               for o in demo_orders):
+            raise RuntimeError("发现非演示订单或演示订单已修改，拒绝清理")
+        if not demo_orders:
+            return 0
         ids = [o.id for o in demo_orders]
         if ids:
             db.query(OrderFile).filter(OrderFile.order_id.in_(ids)).delete(synchronize_session=False)
             db.query(OperationLog).filter(OperationLog.entity_type == "order",
                                           OperationLog.entity_id.in_(ids)).delete(synchronize_session=False)
             db.query(Order).filter(Order.id.in_(ids)).delete(synchronize_session=False)
-            db.query(OrderSeq).delete(synchronize_session=False)
-        demo_users = db.query(User).filter(User.username.like("demo_%")).all()
+            for day in {o.order_date for o in demo_orders}:
+                last = max(o.seq for o in demo_orders if o.order_date == day)
+                db.query(OrderSeq).filter(OrderSeq.order_date == day, OrderSeq.last_seq == last).delete(
+                    synchronize_session=False)
+        demo_users = db.query(User).filter(User.username.in_(DEMO_USERS)).all()
         for u in demo_users:
-            db.query(Order).filter(Order.agent_user_id == u.id).update({"agent_user_id": None}, synchronize_session=False)
-            db.query(Order).filter(Order.assignee_user_id == u.id).update({"assignee_user_id": None}, synchronize_session=False)
             db.query(OperationLog).filter(OperationLog.user_id == u.id).delete(synchronize_session=False)
             db.delete(u)
         db.commit()

@@ -173,7 +173,10 @@
             <el-checkbox-group v-model="dlg.form.api_categories" style="width: 100%">
               <el-checkbox v-for="o in catCheckOptions" :key="o.value" :value="o.value">{{ o.label }}</el-checkbox>
             </el-checkbox-group>
-            <div class="form-extra">勾选后该用户通过 API 只能拉取/创建勾选类型的订单；全不勾 = 全部</div>
+            <div v-if="dlg.invalidScope && !dlg.form.api_categories.length" class="form-extra" role="alert">
+              原项目类型配置无效，API 当前不可访问订单。请重新勾选允许的类型，未勾选将保留原限制。
+            </div>
+            <div v-else class="form-extra">通过 API 只能拉取或创建勾选类型的订单。全部取消勾选即不限制类型。</div>
           </el-form-item>
         </template>
       </el-form>
@@ -276,6 +279,7 @@ async function load() {
 
 function openCreate() {
   Object.assign(dlg, {
+    invalidScope: false,
     visible: true,
     isCreate: true,
     form: { id: null, username: '', password: '', display_name: '', role: 'agent', parent_id: undefined, commission_rate: 0, api_categories: [] },
@@ -284,6 +288,8 @@ function openCreate() {
 
 function openEdit(row) {
   Object.assign(dlg, {
+    invalidScope: Array.isArray(row.api_categories) && !row.api_categories.length,
+    originalScope: [...(row.api_categories || [])].sort().join(','),
     visible: true,
     isCreate: false,
     form: {
@@ -320,7 +326,9 @@ async function save() {
       if (f.role === 'agent') {
         payload.parent_id = f.parent_id || null
         payload.commission_rate = f.commission_rate || 0
-        payload.api_categories = f.api_categories || []
+        if ([...f.api_categories].sort().join(',') !== dlg.originalScope) {
+          payload.api_categories = f.api_categories
+        }
       }
       await http.patch(`/users/${f.id}`, payload)
       ElMessage.success('已保存')

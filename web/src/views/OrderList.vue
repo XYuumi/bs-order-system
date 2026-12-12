@@ -7,7 +7,7 @@
     >
       <template #actions>
         <!-- 写手不负责建单（路由只放开给管理员与代理），这里对他们隐藏 -->
-        <el-button v-if="!auth.isStaffView || auth.isAdmin" type="primary" @click="router.push('/orders/create')">
+        <el-button v-if="canCreate" type="primary" @click="router.push('/orders/create')">
           <Icon icon="ri:add-line" />新建订单
         </el-button>
         <el-button class="bs-eye-btn" size="small" circle title="价格显示/脱敏切换" @click="togglePriceMask">
@@ -38,11 +38,11 @@
       </el-select>
       <el-date-picker
         v-model="dateRange" type="daterange" value-format="YYYY-MM-DD"
-        start-placeholder="开始日期" end-placeholder="结束日期"
+        start-placeholder="创建起日" end-placeholder="创建止日"
         class="f-date" @change="load(1)"
       />
       <el-input
-        v-model="query.keyword" placeholder="搜索单号 / 题目" clearable
+        v-model="query.keyword" :maxlength="100" placeholder="搜索单号 / 题目" clearable
         class="f-keyword" @keyup.enter="load(1)" @clear="load(1)"
       >
         <template #prefix><Icon icon="ri:search-line" /></template>
@@ -54,8 +54,11 @@
         <template #left>
           <template v-if="auth.isStaffView">
             <div class="batch-actions">
+              <el-button v-if="selectedKeys.length" link type="primary" :disabled="batchLoading" @click="clearSelection">
+                清空已选 {{ selectedKeys.length }} 项
+              </el-button>
               <el-dropdown trigger="click" @command="batchChangeStatus">
-                <el-button :disabled="!selectedKeys.length || batchLoading" :loading="batchLoading">
+                <el-button :disabled="!selectedKeys.length || batchLoading || loading" :loading="batchLoading">
                   <Icon icon="ri:arrow-left-right-line" />
                   批量改状态{{ selectedKeys.length ? `（${selectedKeys.length}）` : '' }}
                   <Icon icon="ri:arrow-down-s-line" class="dd-caret" />
@@ -72,7 +75,7 @@
                 </template>
               </el-dropdown>
               <el-dropdown trigger="click" @command="batchChangeDeploy">
-                <el-button :disabled="!selectedKeys.length || batchLoading" :loading="batchLoading">
+                <el-button :disabled="!selectedKeys.length || batchLoading || loading" :loading="batchLoading">
                   <Icon icon="ri:upload-cloud-line" />
                   批量改部署{{ selectedKeys.length ? `（${selectedKeys.length}）` : '' }}
                   <Icon icon="ri:arrow-down-s-line" class="dd-caret" />
@@ -85,7 +88,7 @@
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
-              <el-button v-if="auth.isAdmin" type="danger" :disabled="!selectedKeys.length || batchLoading" :loading="batchLoading" @click="batchDelete">
+              <el-button v-if="auth.isAdmin" type="danger" :disabled="!selectedKeys.length || batchLoading || loading" :loading="batchLoading" @click="batchDelete">
                 <Icon icon="ri:delete-bin-line" />批量删除{{ selectedKeys.length ? `（${selectedKeys.length}）` : '' }}
               </el-button>
             </div>
@@ -129,10 +132,13 @@
       </DataTableToolbar>
 
       <!-- 移动端卡片列表 -->
-      <div class="mobile-orders">
+      <el-alert v-if="loadFailed" type="error" title="订单加载失败" :closable="false" show-icon>
+        请检查网络后重试。<el-button type="primary" link @click="load()">重新加载</el-button>
+      </el-alert>
+      <div v-show="!loadFailed" v-loading="loading" class="mobile-orders">
         <div
           v-for="row in items" :key="row.id" class="mo-card" role="button" tabindex="0"
-          @click="goDetail(row)" @keydown.enter="goDetail(row)"
+          @click="goDetail(row)" @keydown.enter.self="goDetail(row)" @keydown.space.self.prevent="goDetail(row)"
         >
           <div class="mo-top">
             <span class="mono mo-id">{{ row.id }}</span>
@@ -145,24 +151,25 @@
             <span class="price agent">¥{{ maskPrice(Number((auth.isAdmin || auth.isAgent) ? (row.owner_price ?? 0) : (row.agent_price || 0)).toLocaleString()) }}</span>
           </div>
           <div class="mo-foot">
-            <span>期限 {{ row.deadline || '—' }}</span>
+            <span class="deadline" :class="{ overdue: isOverdue(row) }">期限 {{ row.deadline || '—' }}</span>
             <span :class="['src-tag', agentColorClass(row.agent)]">{{ row.agent ? (row.agent.display_name || row.agent.username) : '自接' }}</span>
           </div>
           <div class="mo-actions" @click.stop>
-            <button class="ra-btn view" @click="goDetail(row)"><Icon icon="ri:eye-line" /></button>
-            <button class="ra-btn edit" @click="editRow(row)"><Icon icon="ri:edit-line" /></button>
-            <button v-if="auth.isAdmin" class="ra-btn del" @click="trashRow(row)"><Icon icon="ri:delete-bin-line" /></button>
+            <button class="ra-btn view" aria-label="查看详情" @click="goDetail(row)"><Icon icon="ri:eye-line" /></button>
+            <button v-if="canEdit" class="ra-btn edit" aria-label="编辑订单" @click="editRow(row)"><Icon icon="ri:edit-line" /></button>
+            <button v-if="auth.isAdmin" class="ra-btn del" aria-label="移入回收站" @click="trashRow(row)"><Icon icon="ri:delete-bin-line" /></button>
           </div>
         </div>
         <EmptyState
           v-if="!items.length && !loading"
           icon="ri:file-search-line"
           title="没有找到订单"
-          description="试试调整筛选条件，或创建一张新订单"
+          :description="canCreate ? '试试调整筛选条件，或创建一张新订单' : '试试调整筛选条件'"
         />
         <el-pagination
           v-if="total > query.page_size"
           layout="prev, pager, next"
+          :pager-count="5"
           :total="total"
           :page-size="query.page_size"
           :current-page="query.page"
@@ -172,7 +179,7 @@
       </div>
 
       <el-table
-        class="desktop-table"
+        v-show="!loadFailed" class="desktop-table"
         ref="orderTable"
         v-loading="loading"
         :data="items"
@@ -188,9 +195,9 @@
           <EmptyState
             icon="ri:file-search-line"
             title="没有找到订单"
-            description="试试调整筛选条件，或创建一张新订单"
+            :description="canCreate ? '试试调整筛选条件，或创建一张新订单' : '试试调整筛选条件'"
           >
-            <el-button type="primary" @click="router.push('/orders/create')">新建订单</el-button>
+            <el-button v-if="canCreate" type="primary" @click="router.push('/orders/create')">新建订单</el-button>
             <el-button @click="resetFilters">清空筛选</el-button>
           </EmptyState>
         </template>
@@ -257,16 +264,18 @@
             <template v-else-if="col.key === 'created_at'"><span class="time-cell">{{ fmtTime(row.created_at) }}</span></template>
             <div v-else-if="col.key === 'op'" class="row-actions" @click.stop>
               <button class="ra-btn view" title="查看详情" @click="goDetail(row)"><Icon icon="ri:eye-line" /></button>
-              <button class="ra-btn edit" title="编辑订单" @click="editRow(row)"><Icon icon="ri:pencil-line" /></button>
+              <button v-if="canEdit" class="ra-btn edit" title="编辑订单" @click="editRow(row)"><Icon icon="ri:pencil-line" /></button>
               <button v-if="auth.isAdmin" class="ra-btn del" title="移入回收站" @click="trashRow(row)"><Icon icon="ri:delete-bin-line" /></button>
             </div>
           </template>
         </el-table-column>
       </el-table>
 
-      <div class="pager desktop-pager">
+      <div v-show="!loadFailed" class="pager desktop-pager">
         <span class="pager-summary">
-          共 {{ total }} 条 · 本页 {{ items.length }} 单<template v-if="auth.isAdmin"> · 真实价 ¥{{ sumOwner }}</template> · 代理价 ¥{{ sumAgent }} · 选中 {{ selectedKeys.length }} 项
+          共 {{ total }} 条 · 本页 {{ items.length }} 单
+          <template v-if="auth.isAdmin || auth.isAgent"> · 成交价 ¥{{ sumOwner }}</template>
+          <template v-if="auth.isStaffView"> · 写手价 ¥{{ sumAgent }} · 选中 {{ selectedKeys.length }} 项</template>
         </span>
         <el-pagination
           v-model:current-page="query.page"
@@ -282,7 +291,7 @@
 
     <ArtContextMenu ref="ctxMenu" :items="ctxItems" @select="onCtxAction" />
 
-    <el-dialog v-model="videoVisible" :title="playing?.name" width="880px" destroy-on-close>
+    <el-dialog v-model="videoVisible" :title="playing?.name" width="min(880px, 94vw)" destroy-on-close>
       <video v-if="playing" :key="playing.id" :src="`/api/files/${playing.id}/download`" controls autoplay class="video-player" />
     </el-dialog>
   </div>
@@ -311,6 +320,9 @@ import ExcelIO from '../components/ExcelIO.vue'
 const auth = useAuthStore()
 const router = useRouter()
 const loading = ref(false)
+const loadFailed = ref(false)
+const canCreate = computed(() => auth.isAdmin || auth.isAgent)
+const canEdit = computed(() => auth.isStaffView || auth.isAgent)
 const items = ref([])
 const total = ref(0)
 const qualities = ref([])
@@ -338,8 +350,9 @@ function toggleCol(key, checked) {
   try { localStorage.setItem(COLS_STORE, JSON.stringify(hiddenCols.value)) } catch { /* 忽略 */ }
 }
 function resetCols() {
-  hiddenCols.value = []
+  hiddenCols.value = [...DEFAULT_HIDDEN]
   colOrder.value = []
+  syncDragCols()
   try {
     localStorage.removeItem(COLS_STORE)
     localStorage.removeItem(COLS_ORDER_STORE)
@@ -355,7 +368,7 @@ function buildAllCols() {
     { title: '项目类型', key: 'project_type', width: 126, className: 'hide-md' },
     { title: '品质', key: 'quality', width: 82 },
   ]
-  if (auth.isAdmin) cols.push({ title: '真实价', key: 'owner_price', width: 88, align: 'right' })
+  if (auth.isAdmin) cols.push({ title: '成交价', key: 'owner_price', width: 88, align: 'right' })
   // 代理看自己的成交价，其他人看写手价
   cols.push(auth.isAgent
     ? { title: '成交价', key: 'owner_price', width: 88, align: 'right' }
@@ -369,7 +382,7 @@ function buildAllCols() {
     { title: '期限', key: 'deadline', width: 112, className: 'nowrap-col' },
     { title: '创建时间', key: 'created_at', width: 138, className: 'hide-md nowrap-col' },
   )
-  cols.push({ title: '操作', key: 'op', width: 116, fixed: 'right', required: true })
+  cols.push({ title: '操作', key: 'op', width: auth.isAdmin ? 124 : 94, fixed: 'right', required: true })
   return cols
 }
 
@@ -470,7 +483,7 @@ function agentColorClass(agent) {
   return 'agc' + (hash % 8)
 }
 
-// ===== 本页合计（分页行内联摘要用：真实价 / 代理价 / 选中数） =====
+// ===== 本页合计（分页行内联摘要用：成交价 / 写手价 / 选中数） =====
 const sumOwner = computed(() => maskPrice(items.value.reduce((a, r) => a + Number(r.owner_price || 0), 0).toFixed(2).replace(/\.00$/, '')))
 const sumAgent = computed(() => maskPrice(items.value.reduce((a, r) => a + Number(r.agent_price || 0), 0).toFixed(2).replace(/\.00$/, '')))
 
@@ -481,7 +494,7 @@ const ctxRow = ref(null)
 const ctxItems = computed(() => {
   const list = [
     { key: 'view', label: '查看详情', icon: 'ri:eye-line' },
-    { key: 'edit', label: '编辑订单', icon: 'ri:pencil-line' },
+    ...(canEdit.value ? [{ key: 'edit', label: '编辑订单', icon: 'ri:pencil-line' }] : []),
     { key: 'copy', label: '复制单号', icon: 'ri:file-copy-line' },
   ]
   if (auth.isAdmin) list.push({ key: 'trash', label: '移入回收站', icon: 'ri:delete-bin-line', danger: true })
@@ -554,23 +567,39 @@ function fmtTime(t) {
 }
 
 let loadSeq = 0
+let lastFilters = ''
 async function load(page) {
   if (page) query.page = page
   query.date_from = dateRange.value?.[0] || ''
   query.date_to = dateRange.value?.[1] || ''
+  const filters = JSON.stringify(exportParams.value)
+  // 翻页保留选择，切换筛选后不能误操作已不可见的旧订单。
+  if (filters !== lastFilters) {
+    lastFilters = filters
+    clearSelection()
+    query.page = 1
+  }
   const seq = ++loadSeq
   loading.value = true
+  loadFailed.value = false
   try {
     const params = Object.fromEntries(Object.entries(query).filter(([, v]) => v !== '' && v != null))
     const data = await http.get('/orders', { params })
     if (seq !== loadSeq) return
+    const lastPage = Math.max(1, Math.ceil(data.total / query.page_size))
+    if (query.page > lastPage) return load(lastPage)
     items.value = data.items
     total.value = data.total
+    for (const row of items.value) {
+      if (selectionMap.has(row.id)) selectionMap.set(row.id, row)
+    }
   } catch {
     // 失败时清空列表与总数：不能让旧 total 配空列表，把接口失败伪装成“筛选无结果”
     if (seq === loadSeq) {
+      clearSelection()
       items.value = []
       total.value = 0
+      loadFailed.value = true
     }
   } finally {
     if (seq === loadSeq) loading.value = false
@@ -634,6 +663,7 @@ async function trashRow(row) {
   if (pwd == null) return
   await http.delete(`/orders/${row.id}`, withConfirm(pwd))
   ElMessage.success('已移入回收站')
+  orderTable.value?.toggleRowSelection(row, false)
   load()
 }
 
@@ -662,22 +692,25 @@ const batchStatusOptions = computed(() => {
 
 const selectedRows = computed(() => Array.from(selectionMap.values()))
 
-function canBatchTo(from, to) {
+function canBatchTo(row, to) {
+  const from = row.status
+  if (!auth.isAdmin && row.assignee && row.assignee.id !== auth.user?.id) return false
   if (from === 'cancelled' || from === to) return false
   if (auth.isAdmin) return ADMIN_BATCH_TARGETS.includes(to)
   return (STAFF_TRANSITIONS[from] || []).includes(to)
 }
 function eligibleFor(status) {
-  return selectedRows.value.some((r) => canBatchTo(r.status, status))
+  return selectedRows.value.some((r) => canBatchTo(r, status))
 }
 function countEligible(status) {
-  return selectedRows.value.filter((r) => canBatchTo(r.status, status)).length
+  return selectedRows.value.filter((r) => canBatchTo(r, status)).length
 }
 
 const orderTable = ref(null)
 function onSelectionChange(rows) {
-  const pageIds = new Set(items.value.map((r) => r.id))
-  for (const id of pageIds) selectionMap.delete(id)
+  if (loading.value) return
+  // reserve-selection 已包含跨页选择，始终按表格当前选择集同步。
+  selectionMap.clear()
   for (const row of rows) selectionMap.set(row.id, row)
   selectedKeys.value = Array.from(selectionMap.keys())
 }
@@ -688,8 +721,9 @@ function clearSelection() {
 }
 
 async function batchChangeStatus(status) {
-  const eligible = selectedRows.value.filter((r) => canBatchTo(r.status, status))
+  const eligible = selectedRows.value.filter((r) => canBatchTo(r, status))
   if (!eligible.length) return
+  if (eligible.length > 100) return ElMessage.warning('一次最多可修改 100 个订单的状态，请分批操作')
   const skip = selectedKeys.value.length > eligible.length ? `，其余 ${selectedKeys.value.length - eligible.length} 个状态不适用会自动跳过` : ''
   try {
     await ElMessageBox.confirm(
@@ -712,10 +746,11 @@ async function batchChangeStatus(status) {
 }
 
 async function batchChangeDeploy(deployStatus) {
-  if (!selectedKeys.value.length) return
+  const ids = [...selectedKeys.value]
+  if (!ids.length) return
   try {
     await ElMessageBox.confirm(
-      `将把选中的 ${selectedKeys.value.length} 个订单部署状态统一修改。确定继续吗？`,
+      `将把选中的 ${ids.length} 个订单部署状态统一修改。确定继续吗？`,
       `批量改部署为「${DEPLOY_LABEL[deployStatus]}」`,
       { confirmButtonText: '确定', cancelButtonText: '取消', type: 'warning' },
     )
@@ -724,7 +759,7 @@ async function batchChangeDeploy(deployStatus) {
   let ok = 0
   let fail = 0
   try {
-    for (const id of selectedKeys.value) {
+    for (const id of ids) {
       try {
         await http.post(`/orders/${id}/deploy-status`, { deploy_status: deployStatus })
         ok++
@@ -740,21 +775,22 @@ async function batchChangeDeploy(deployStatus) {
 }
 
 async function batchDelete() {
-  if (!selectedKeys.value.length) return
+  const ids = [...selectedKeys.value]
+  if (!ids.length) return
   try {
     await ElMessageBox.confirm(
-      `确定将选中的 ${selectedKeys.value.length} 个订单移入回收站吗？可在回收站恢复。`,
+      `确定将选中的 ${ids.length} 个订单移入回收站吗？可在回收站恢复。单号：${ids.slice(0, 5).join("、")}${ids.length > 5 ? " 等" : ""}`,
       '批量删除（移入回收站）',
       { confirmButtonText: '批量删除', cancelButtonText: '取消', type: 'warning', confirmButtonClass: 'el-button--danger' },
     )
   } catch { return }
-  const pwd = await sensitiveConfirm({ title: '批量删除确认', content: `将删除 ${selectedKeys.value.length} 个订单，需要密码二次确认` })
+  const pwd = await sensitiveConfirm({ title: '批量删除确认', content: `将删除 ${ids.length} 个订单，需要密码二次确认` })
   if (pwd == null) return
   batchLoading.value = true
   let ok = 0
   let fail = 0
   try {
-    for (const id of selectedKeys.value) {
+    for (const id of ids) {
       try {
         await http.delete(`/orders/${id}`, withConfirm(pwd))
         ok++
@@ -910,6 +946,13 @@ onMounted(() => {
 @media (max-width: 900px) { :deep(.hide-sm) { display: none !important; } }
 @media (max-width: 620px) { :deep(.hide-xs) { display: none !important; } }
 @media (max-width: 900px) {
+  .order-page :deep(.filter-fields) {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  .order-page :deep(.filter-fields > .el-date-editor),
+  .order-page :deep(.filter-fields > .f-keyword),
+  .order-page :deep(.filter-fields > .f-ptype:nth-last-child(3)) { grid-column: 1 / -1; }
+  .order-page :deep(.filter-actions .el-button + .el-button) { margin-left: 0; }
   .f-status, .f-quality, .f-ptype, .f-agent, .f-date, .f-keyword { width: 100% !important; }
   .table-card { padding: 12px; }
   .pager { flex-direction: column; align-items: flex-start; }
@@ -917,8 +960,9 @@ onMounted(() => {
 }
 @media (max-width: 620px) {
   .desktop-table, .desktop-pager { display: none !important; }
-  .mobile-orders { display: flex; flex-direction: column; gap: 10px; }
-  .batch-actions { display: none; }
+  .mobile-orders { min-height: 90px; display: flex; flex-direction: column; gap: 10px; }
+  .batch-actions, .tool-btn { display: none; }
+  .mo-actions .ra-btn { width: 36px; height: 36px; font-size: 16px; }
   .mo-card {
     position: relative; width: 100%; text-align: left; cursor: pointer;
     padding: 13px 14px 11px; border-radius: var(--radius);
@@ -928,7 +972,7 @@ onMounted(() => {
   .mo-card:active { transform: scale(0.995); }
   .mo-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .mo-id { font-size: 11.5px; color: var(--text-2); font-weight: 600; }
-  .mo-title { font-size: 13.5px; font-weight: 550; line-height: 1.45; padding-right: 12px; }
+  .mo-title { overflow-wrap: anywhere; font-size: 13.5px; font-weight: 550; line-height: 1.45; padding-right: 12px; }
   .mo-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .mo-tags .price { margin-left: auto; font-size: 13px; }
   .mo-foot { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-3); border-top: 1px solid var(--border); padding-top: 7px; }

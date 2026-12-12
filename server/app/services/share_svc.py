@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import event
 from sqlalchemy import func as sa_func
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, load_only, selectinload
 
 from ..constants import CLOSED_STATUSES, DONE_STATUSES
 from ..models import Order, Quality, User
@@ -83,7 +83,7 @@ def get_or_create_token(db: Session, kind: str) -> str:
 
 def check_token(db: Session, kind: str, token: str) -> bool:
     saved = get_setting(db, TOKEN_KEYS.get(kind, "")) or ""
-    return bool(saved) and hmac.compare_digest(saved, token)
+    return bool(saved) and saved.isascii() and token.isascii() and hmac.compare_digest(saved, token)
 
 
 PT_CN = {"program": "纯程序设计", "thesis": "纯论文", "thesis_program": "论文+设计"}
@@ -96,15 +96,19 @@ def screen_data(db: Session) -> dict:
     orders = (
         db.query(Order)
         .filter(Order.is_deleted == False)  # noqa: E712
-        .options(selectinload(Order.quality), selectinload(Order.agent))
+        .options(load_only(Order.id, Order.title, Order.status, Order.quality_id, Order.project_type,
+                           Order.created_at, Order.accepted_at, Order.completed_at, Order.deadline),
+                 selectinload(Order.quality))
         .all()
     )
     closed = [o for o in orders if o.status in CLOSED_STATUSES]
     done = [o for o in orders if o.status in DONE_STATUSES]
     month_orders = [o for o in orders if o.created_at and o.created_at >= month_start]
-    on_time_total = [o for o in orders if o.completed_at and o.deadline]
+    on_time_total = [o for o in done if o.completed_at and o.deadline]
     on_time_hit = [o for o in on_time_total if o.completed_at.date() <= o.deadline]
-    cycles = [(o.completed_at - o.accepted_at).days for o in closed if o.completed_at and o.accepted_at]
+    cycles = [max((o.completed_at - o.accepted_at).total_seconds() / 86400, 0.0)
+              for o in done if o.completed_at and o.accepted_at]
+    active_total = sum(o.status != "cancelled" for o in orders)
 
     # 近 12 个月单量
     monthly: dict[str, int] = {}
@@ -135,7 +139,7 @@ def screen_data(db: Session) -> dict:
             "total": len(orders),
             "month_new": len(month_orders),
             "closed": len(closed),
-            "close_rate": round(len(closed) / max(len(orders), 1) * 100, 1),
+            "close_rate": round(len(closed) / max(active_total, 1) * 100, 1),
             "on_time_rate": round(len(on_time_hit) / max(len(on_time_total), 1) * 100, 1),
             "avg_cycle_days": round(sum(cycles) / len(cycles), 1) if cycles else 0,
         },
@@ -156,7 +160,7 @@ def rank_data(db: Session) -> dict:
     orders = (
         db.query(Order)
         .filter(Order.is_deleted == False)  # noqa: E712
-        .options(selectinload(Order.agent))
+        .options(load_only(Order.agent_user_id, Order.created_at, Order.completed_at, Order.deadline, Order.status))
         .all()
     )
     agents = db.query(User).filter(User.role == "agent", User.is_active == True).all()  # noqa: E712
@@ -171,7 +175,7 @@ def rank_data(db: Session) -> dict:
             s["month"] += 1
         if o.status in CLOSED_STATUSES:
             s["closed"] += 1
-        if o.completed_at and o.deadline:
+        if o.status in DONE_STATUSES and o.completed_at and o.deadline:
             s["deadline"] += 1
             if o.completed_at.date() <= o.deadline:
                 s["on_time"] += 1
@@ -180,10 +184,10 @@ def rank_data(db: Session) -> dict:
     rows = []
     for s in stat.values():
         on_time_rate = round(s["on_time"] / s["deadline"] * 100, 1) if s["deadline"] else None
-        stars = round(on_time_rate / 20) if on_time_rate is not None else 4
+        stars = max(1, min(5, round(on_time_rate / 20))) if on_time_rate is not None else 0
         rows.append({
             "name": s["name"], "month_count": s["month"], "total": s["total"], "closed": s["closed"],
-            "on_time_rate": on_time_rate, "stars": max(1, min(5, stars)),
+            "on_time_rate": on_time_rate, "stars": stars,
         })
     rows.sort(key=lambda x: (-x["month_count"], -x["total"]))
 

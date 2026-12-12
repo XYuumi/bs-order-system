@@ -200,6 +200,8 @@ cd web && npm run dev                                      # 终端 2，访问 h
 
 ### 演示数据
 
+仅限已初始化、库名以 `_demo` 结尾的独立演示库。演示库使用独立配置、密钥和上传目录，不要在生产实例上执行。
+
 ```bash
 cd server
 python scripts/demo_data.py create     # 生成 2 个代理、1 个写手与 30 笔跨 8 个月的订单，并打印演示账号密码
@@ -211,7 +213,7 @@ python scripts/demo_data.py clean      # 清理演示数据
 - [宝塔面板部署](docs/宝塔部署.md)：从上传代码到配置进程、Nginx 反代、计划任务备份的完整步骤。
 - [通用部署说明](docs/部署说明.md)：systemd、HTTPS、Redis、备份与安全要点。
 
-升级时替换 `server/` 与 `web/dist` 后重启进程即可；老库无需手工迁移，启动时会自动补齐缺失的表与列，`server/sql/` 下的脚本仅作兜底。
+升级请先对照版本差异、备份数据库和上传目录并验证可恢复性。在独立发布目录构建，沿用现有配置、密钥和持久化路径；不要整目录覆盖 `server/`。启动会自动建缺表、尝试补列并回填部分历史数据，请先在隔离库演练，核对启动日志与业务数据。禁止在生产目录运行测试、清理、初始化或恢复脚本。
 
 ## 常用脚本
 
@@ -220,16 +222,18 @@ python scripts/demo_data.py clean      # 清理演示数据
 | 脚本 | 用途 |
 |---|---|
 | `python scripts/backup.py` | 加密备份数据库（默认保留 14 份） |
-| `python scripts/restore_backup.py [备份文件]` | 从最新的加密备份恢复，恢复前自动快照 |
+| `python scripts/restore_backup.py [备份文件]` | 只读预检，省略文件时选择 BACKUP_DIR 中最新的系统备份 |
 | `python scripts/set_admin_password.py` | 重置管理员密码：`NEW_ADMIN_PASSWORD=新密码 python scripts/set_admin_password.py` |
 | `python scripts/run_sql.py sql/<脚本>.sql` | 执行数据库迁移脚本 |
 | `python scripts/demo_data.py create \| clean` | 生成 / 清理演示数据 |
 
 > `backup.py` 只备份数据库，不包含 `server/data/uploads/` 中的交付文件，请另行备份该目录。
 
+**恢复演练**　仅在隔离实例中，先创建与来源版本一致的空表，确认实际库名、备份密钥和文件。相对文件名按 `BACKUP_DIR` 解析。预检会检查解密、表和部分字段兼容性，无法验证所有数据库约束。要实际写入，需显式运行 `python scripts/restore_backup.py <文件> --apply --confirm-db <演练库名>`。这会先创建快照，再覆盖备份包含的表。旧备份可能省略空表，存在未覆盖的关联数据时应使用新的空演练库。恢复后核对记录、金额和附件。不得将此命令当作升级步骤。
+
 ## 测试
 
-测试使用独立的 `bs_order_system_test` 库（需预先创建），每次运行都会清空并重建其中的表，不会触碰业务库：
+测试需要预先创建独立空库 `bs_order_system_test`。连接目标不符或已有表时中止，成功运行后只清理测试创建的模型表。使用隔离实例与专用测试账号，禁止连接生产服务。
 
 ```bash
 cd server

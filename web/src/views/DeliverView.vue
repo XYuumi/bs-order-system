@@ -59,11 +59,11 @@
                 </span>
                 <div class="ds-copy">
                   <span class="ds-label">验收状态</span>
-                  <strong class="ds-value">{{ accepted ? '已验收' : '待客户确认' }}</strong>
+                  <strong class="ds-value">{{ accepted ? '已验收' : files.length ? '待客户确认' : '暂无在线交付文件' }}</strong>
                   <span class="ds-desc">
                     {{ accepted
                       ? `${fmtAccept(data.order.accepted_at)} 已确认收到全部交付物`
-                      : '请检查全部交付物，确认无误后点击验收' }}
+                      : files.length ? '请检查全部交付物，确认无误后点击验收' : '如未通过其他渠道收到交付物，请先联系对接人' }}
                   </span>
                 </div>
               </div>
@@ -76,8 +76,8 @@
         <transition name="accept-pop">
           <div v-if="!accepted" class="dl-accept-bar">
             <div class="dl-accept-copy">
-              <span class="dl-accept-title">确认交付内容无误？</span>
-              <span class="dl-accept-hint">验收后订单将进入完成状态；如有问题请先联系对接人。</span>
+              <span class="dl-accept-title">{{ files.length ? '确认交付内容无误？' : '已通过其他渠道收齐文件？' }}</span>
+              <span class="dl-accept-hint">验收会记录确认时间并通知对接人。未收齐或有疑问时，请暂缓确认。</span>
             </div>
             <el-button
               type="success"
@@ -88,7 +88,7 @@
               @click="onAccept"
             >
               <Icon v-if="!accepting" icon="ri:checkbox-circle-line" class="dl-accept-ic" />
-              确认验收
+              {{ files.length ? '确认验收' : '确认线下验收' }}
             </el-button>
           </div>
         </transition>
@@ -146,11 +146,11 @@
         </section>
 
         <EmptyState
-          v-if="!files.length"
+          v-if="!files.length && !accepted"
           compact
           icon="ri:inbox-archive-line"
-          title="交付内容准备中"
-          description="对接人上传后会自动出现在这里，请稍后再来看看"
+          title="等待在线文件"
+          description="对接人上传后，请刷新此页查看"
         />
 
         <footer class="dl-foot">
@@ -263,10 +263,12 @@ async function onAccept() {
   if (accepting.value || confirming.value || accepted.value) return
   confirming.value = true
   try {
-    await ElMessageBox.confirm('确认已收到全部交付物并验收通过？', '确认验收', {
+    const prompt = files.value.length ? '确认已收到全部交付物并验收通过？'
+      : '此页面没有可下载的文件。请仅在已通过其他渠道收齐并检查全部交付物后确认。'
+    await ElMessageBox.confirm(prompt, '确认验收', {
       confirmButtonText: '确认验收',
       cancelButtonText: '再检查一下',
-      type: 'success',
+      type: files.value.length ? 'success' : 'warning',
     })
   } catch {
     return

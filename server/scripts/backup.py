@@ -1,7 +1,7 @@
 """数据库自动备份（加密 JSON）。用法（server 目录）：
   .venv/Scripts/python.exe scripts/backup.py
 与后台「一键备份」共用 app.services.backup_svc：Fernet 加密、保留最近 14 份。
-恢复：.venv/Scripts/python.exe scripts/restore_backup.py（自动选最新备份）
+只读预检：.venv/Scripts/python.exe scripts/restore_backup.py（实际恢复需显式指定文件和目标库）
 """
 from __future__ import annotations
 

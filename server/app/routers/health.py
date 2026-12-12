@@ -19,7 +19,7 @@ from ..config import BACKUP_DIR, UPLOAD_DIR
 from ..database import SessionLocal
 from ..deps import require_admin
 from ..models import User
-from ..services.backup_svc import FILE_PREFIX
+from ..services.backup_svc import _backup_files
 
 router = APIRouter(prefix="/api/admin", tags=["health"])
 
@@ -107,14 +107,8 @@ def _check_uploads() -> tuple[str, str]:
     return "ok", detail
 
 
-def _backup_files() -> list[Path]:
-    if not BACKUP_DIR.is_dir():
-        return []
-    return [p for p in BACKUP_DIR.glob(FILE_PREFIX + "*") if p.is_file()]
-
-
 def _check_backups() -> tuple[str, str]:
-    files = _backup_files()
+    files = [p for p in _backup_files(BACKUP_DIR) if p.stat().st_size > 0]
     if not files:
         return "warn", "暂无备份，建议在「数据备份」页立即创建"
     latest = max(files, key=lambda p: p.stat().st_mtime)

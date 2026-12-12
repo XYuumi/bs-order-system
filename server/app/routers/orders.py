@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+from zipfile import BadZipFile
 
 from pydantic import BaseModel, Field
 from datetime import date, datetime, time, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, selectinload
@@ -53,7 +55,7 @@ from ..services.order_svc import (
     set_order_status,
     trash_query,
 )
-from ..services.pricing import compute_prices, get_quality_by_code
+from ..services.pricing import compute_prices, get_quality_by_code, money
 from urllib.parse import quote
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -75,8 +77,11 @@ def snapshot_requirement(db: Session, order: Order, user, remark: str = "") -> N
     ))
 
 
-def get_order_or_404(db: Session, order_id: str) -> Order:
-    order = order_query(db).filter(Order.id == order_id).first()
+def get_order_or_404(db: Session, order_id: str, *, for_update: bool = False) -> Order:
+    query = order_query(db).filter(Order.id == order_id)
+    if for_update:
+        query = query.with_for_update()
+    order = query.first()
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
     return order
@@ -107,11 +112,13 @@ def tech_suggestions(
     """
     from sqlalchemy import func as _func
 
-    rows = (
+    history = (
         db.query(Order.tech_stack, _func.count(Order.id).label("cnt"))
         .filter(Order.is_deleted == False, Order.tech_stack.isnot(None))  # noqa: E712
-        .group_by(Order.tech_stack).all()
     )
+    if user.role == "agent":
+        history = history.filter(Order.agent_user_id == user.id)
+    rows = history.group_by(Order.tech_stack).all()
     hist = [ts.strip() for ts, _ in sorted(rows, key=lambda r: -r[1]) if ts and ts.strip()]
 
     t = (title or "").lower()
@@ -178,7 +185,7 @@ def list_orders(
 
     total = q.count()
     items = (
-        q.order_by(Order.created_at.desc())
+        q.order_by(Order.created_at.desc(), Order.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
@@ -301,14 +308,13 @@ def create_order_endpoint(
         _notify_created,
         order.id, order.title,
         (agent_user.display_name or agent_user.username) if agent_user else None,
-        float(order.owner_price),
     )
     return {"order": order_view(order, user.role)}
 
 
-def _notify_created(order_id, title, agent_name, price):
+def _notify_created(order_id, title, agent_name):
     from ..services.webhook import notify_order_created
-    notify_order_created(order_id, title, agent_name, price)
+    notify_order_created(order_id, title, agent_name)
 
 
 @router.post("/batch-status")
@@ -416,7 +422,7 @@ def export_orders_csv(
     import csv
     import io
 
-    q = order_query(db)
+    q = order_query(db, streaming=True)
     if status:
         q = q.filter(Order.status == status)
     if quality:
@@ -432,7 +438,7 @@ def export_orders_csv(
         q = q.filter(Order.created_at >= datetime.combine(date_from, time.min))
     if date_to:
         q = q.filter(Order.created_at < datetime.combine(date_to + timedelta(days=1), time.min))
-    q = q.order_by(Order.created_at.desc())
+    q = q.order_by(Order.created_at.desc(), Order.id.desc())
 
     STATUS_CN = {"pending": "待开始", "in_progress": "制作中", "completed": "已完成",
                  "closed": "已结单", "after_sale": "售后中", "cancelled": "已取消"}
@@ -447,13 +453,13 @@ def export_orders_csv(
         # Excel/Sheets 会把 = + - @ 开头的单元格当公式执行，文本前加单引号。
         return "'" + text if text[:1] in ("=", "+", "-", "@") else text
 
-    writer.writerow(["单号", "题目", "项目类型", "品质", "倍率", "真实价", "代理价", "状态", "部署状态",
+    writer.writerow(["单号", "题目", "项目类型", "品质", "倍率", "成交价", "写手价", "状态", "部署状态",
                      "交付期限", "来源代理", "制作负责人", "创建时间", "完成时间", "结单时间", "备注"])
     # 用 yield_per 游标批次从库里取，避免一次性 ORM 实例化全表；另设硬上限兜底内存。
     MAX_EXPORT_ROWS = 20000
     exported = 0
     truncated = False
-    for o in q.yield_per(500):
+    for o in q.limit(MAX_EXPORT_ROWS + 1).yield_per(500):
         if exported >= MAX_EXPORT_ROWS:
             truncated = True
             break
@@ -838,7 +844,7 @@ def update_order_deadline(
 ):
     """日历拖拽改期：仅管理员可调整交期，写手/代理不能改客户承诺日期。"""
     rate_limit(request, "order_deadline", f"{user.id}:{client_ip(request)}", limit=60, window_seconds=60)
-    order = get_order_or_404(db, order_id)
+    order = get_order_or_404(db, order_id, for_update=True)
     if order.status == "cancelled":
         raise HTTPException(status_code=400, detail="已取消订单不可改期")
     old = order.deadline
@@ -1045,7 +1051,7 @@ def update_order(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    order = get_order_or_404(db, order_id)
+    order = get_order_or_404(db, order_id, for_update=True)
     ensure_access(order, user)
 
     changes: dict = {}
@@ -1059,8 +1065,13 @@ def update_order(
             setattr(order, field, new_value)
             changes[field] = new_value
 
-    if user.role == "agent" and order.agent_user_id != user.id and order.created_by != user.id:
-        raise HTTPException(status_code=403, detail="代理只能修改自己的订单")
+    if user.role == "agent" and fields.intersection({"source_requirement", "source_apply_mode", "requirement_notes"}):
+        raise HTTPException(status_code=403, detail="仅工作人员可编辑内部原始需求资料")
+    if user.role != "admin":
+        if body.agent_username is not None and body.agent_username != (order.agent.username if order.agent else ""):
+            raise HTTPException(status_code=403, detail="仅管理员可变更来源代理")
+        if body.owner_price is not None:
+            raise HTTPException(status_code=403, detail="仅管理员可修改成交价")
 
     if "title" in fields and body.title is not None:
         title = body.title.strip()
@@ -1093,6 +1104,8 @@ def update_order(
     if "deadline" in fields:
         if body.deadline != order.deadline and user.role != "admin":
             raise HTTPException(status_code=403, detail="仅管理员可修改交付期限")
+        if body.deadline != order.deadline and order.status == "cancelled":
+            raise HTTPException(status_code=400, detail="已取消订单不可改期")
         apply("deadline", body.deadline)
     if "tech_stack" in fields:
         apply("tech_stack", (body.tech_stack or "").strip() or None)
@@ -1120,6 +1133,10 @@ def update_order(
             order.source_apply_mode = body.source_apply_mode
             changes["source_apply_mode"] = body.source_apply_mode
 
+    # 手填成交价与新建订单和定价公式统一按分四舍五入，再比较并写入审计记录。
+    override = money(body.owner_price) if body.owner_price is not None else None
+    if override is not None and override <= 0:
+        raise HTTPException(status_code=400, detail="成交价必须大于 0")
     # 品质变更 → 重新计价（管理员可同时显式指定真实价）
     if body.quality_code and body.quality_code != (order.quality.code if order.quality else ""):
         # 品质决定成交价与写手价，改品质等于改价：仅管理员可改（写手调高品质会直接抬高自己的写手价）
@@ -1129,15 +1146,15 @@ def update_order(
         if not quality:
             raise HTTPException(status_code=400, detail=f"品质不存在或已停用: {body.quality_code}")
         owner_price, agent_price, multiplier = compute_prices(db, quality)
-        if user.role == "admin" and body.owner_price is not None:
+        if override is not None:
             from ..deps import require_password_confirm
             require_password_confirm(request, user)
-            if float(body.owner_price) < float(agent_price):
+            if override < float(agent_price):
                 raise HTTPException(
                     status_code=400,
                     detail=f"真实价不能低于代理价（当前代理价 {float(agent_price):.2f}），否则毛利为负",
                 )
-            owner_price = body.owner_price
+            owner_price = override
         before.update({"quality": order.quality.code, "owner_price": float(order.owner_price),
                        "agent_price": float(order.agent_price)})
         order.quality_id = quality.id
@@ -1146,18 +1163,18 @@ def update_order(
         order.agent_price = agent_price
         changes.update({"quality": quality.code, "owner_price": float(owner_price),
                         "agent_price": float(agent_price)})
-    elif body.owner_price is not None and user.role == "admin":
-        if float(body.owner_price) != float(order.owner_price):
+    elif override is not None:
+        if override != float(order.owner_price):
             from ..deps import require_password_confirm
             require_password_confirm(request, user)
-            if float(body.owner_price) < float(order.agent_price):
+            if override < float(order.agent_price):
                 raise HTTPException(
                     status_code=400,
                     detail=f"真实价不能低于代理价（当前代理价 {float(order.agent_price):.2f}），否则毛利为负",
                 )
             before["owner_price"] = float(order.owner_price)
-            order.owner_price = body.owner_price
-            changes["owner_price"] = float(body.owner_price)
+            order.owner_price = override
+            changes["owner_price"] = override
 
     if body.agent_username is not None and user.role == "admin":
         if body.agent_username == "":
@@ -1358,6 +1375,25 @@ def delete_requirement(
     return {"ok": True, "message": "需求书已删除（可在历史版本中恢复）"}
 
 
+async def read_requirement_file(file: UploadFile) -> tuple[str, str, bool, int]:
+    """三处入口共用文件与原文字数上限，避免预解析时丢掉后半段内容。"""
+    data = await file.read(MAX_FILE_MB * 1024 * 1024 + 1)
+    filename = file.filename or ""
+    try:
+        text, matched = await run_in_threadpool(extract_text, filename, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (BadZipFile, KeyError, SyntaxError) as exc:
+        # 缺少必要部件、无效 ZIP 或 XML 时 python-docx 会抛出不同异常。
+        raise HTTPException(status_code=400, detail="无法解析文档，请检查文件是否损坏或格式错误") from exc
+    text = text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="未能从文件中提取到文字（可能是扫描件/图片型 PDF，请改传 Word/TXT）")
+    if len(text) > SOURCE_REQUIREMENT_MAX_CHARS:
+        raise HTTPException(status_code=400, detail=f"文件内容过长（超过 {SOURCE_REQUIREMENT_MAX_CHARS:,} 字符），请精简或拆分后上传")
+    return filename, text, matched, len(data)
+
+
 @router.post("/{order_id}/requirement/upload")
 async def upload_requirement(
     order_id: str,
@@ -1377,18 +1413,7 @@ async def upload_requirement(
     ensure_access(order, user)
     rate_limit(request, "req_upload", f"{user.id}:{client_ip(request)}", limit=10, window_seconds=60)
 
-    data = await file.read()
-    filename = file.filename or ""
-    try:
-        text, matched = extract_text(filename, data)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    text = text.strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="未能从文件中提取到内容")
-    # 上限与建单/编辑入参一致：超长直接拒绝，不做静默截断
-    if len(text) > SOURCE_REQUIREMENT_MAX_CHARS:
-        raise HTTPException(status_code=400, detail=f"文件内容过长（超过 {SOURCE_REQUIREMENT_MAX_CHARS:,} 字符），请精简或拆分后上传")
+    filename, text, _, _ = await read_requirement_file(file)
 
     # 优先识别本系统九章 JSON → 直接导入
     document = None
@@ -1404,12 +1429,12 @@ async def upload_requirement(
 
     # 非系统格式：尝试结构化解析
     if document is None:
-        imported = text_to_doc(order.title, text[:20000])
+        imported = text_to_doc(order.title, text)
         if imported is not None:
             document = imported
             note = "已将上传文档解析为九章结构（内容未改写，可逐条编辑）"
         else:
-            document = docgen.build_raw_doc(order.title, text[:20000])
+            document = docgen.build_raw_doc(order.title, text)
             source = "manual"
             note = "上传文档按原文展示（未识别出章节结构）"
 
@@ -1419,8 +1444,9 @@ async def upload_requirement(
     order.requirement = json.dumps(document, ensure_ascii=False)
     order.requirement_source = source
     order.requirement_updated_at = datetime.now()
-    # 同步更新原始需求文本（后续 AI 重新生成时以此为参考）
-    order.source_requirement = text[:20000]
+    # 代理可替换对外需求书，但不能覆盖其不可见的内部原始资料。
+    if user.role in ("admin", "staff"):
+        order.source_requirement = text
     log_op(db, "requirement_upload", request=request, user=user,
            entity_type="order", entity_id=order.id,
            detail={"filename": filename[:100], "mode": document.get("mode", ""), "note": note})
@@ -1442,7 +1468,7 @@ def agent_start_production(
     """
     if user.role != "agent":
         raise HTTPException(status_code=403, detail="该按钮供代理确认开工使用；写手请在详情页点「开始制作」")
-    order = get_order_or_404(db, order_id)
+    order = get_order_or_404(db, order_id, for_update=True)
     ensure_access(order, user)
     if order.status != "pending":
         raise HTTPException(status_code=400, detail=f"当前状态为「{STATUS_CN.get(order.status, order.status)}」，只有待开始的订单需要确认开工")
@@ -1573,17 +1599,8 @@ async def parse_requirement_file(
 ):
     """建单前解析客户原始需求文档：提取文字；本系统九章 JSON、九章格式的文档标记为可直接导入。"""
     rate_limit(request, "req_parse", f"{user.id}:{client_ip(request)}", limit=20, window_seconds=60)
-    data = await file.read()
-    filename = file.filename or ""
-    try:
-        text, matched = extract_text(filename, data)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    text = text.strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="未能从文件中提取到文字（可能是扫描件/图片型 PDF，请改传 Word/TXT）")
-    truncated = len(text) > 20000
-    nine_chapter = not matched and is_nine_chapter_text(text[:20000])
+    filename, text, matched, size = await read_requirement_file(file)
+    nine_chapter = not matched and is_nine_chapter_text(text)
     if matched:
         message = "格式与本系统一致，可直接导入为需求书，无需 AI"
     elif nine_chapter:
@@ -1592,13 +1609,12 @@ async def parse_requirement_file(
         message = "已提取文字；解析原文时由 AI 辅助整理成九章结构，AI 生成时按此内容转换为本系统格式"
     else:
         message = "已提取文字；未配置 AI：文档不是九章格式时，解析原文将按原文展示"
-    message += "；原文过长已截断保存" if truncated else ""
     return {
         "filename": filename,
-        "size": len(data),
+        "size": size,
         "chars": len(text),
-        "truncated": truncated,
-        "text": text[:20000],
+        "truncated": False,
+        "text": text,
         "format_matched": matched or nine_chapter,
         "ai_ready": ai_available(db),  # 建单页据此提示「解析原文」能否用 AI 辅助归类
         "max_mb": MAX_FILE_MB,

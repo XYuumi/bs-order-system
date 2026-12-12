@@ -466,10 +466,10 @@ def build_template_doc(title: str, tech_stack: str | None = None) -> dict:
 # 结构校验与兜底归一化：AI 输出 / 编辑器保存的内容都先过这里
 # ---------------------------------------------------------------------------
 
-def _as_str_list(v, limit: int = 60) -> list[str]:
+def _as_str_list(v) -> list[str]:
     if not isinstance(v, list):
         return []
-    return [str(x).strip() for x in v if str(x).strip()][:limit]
+    return [str(x).strip() for x in v if str(x).strip()]
 
 
 def _as_table(v) -> list[list[str]]:
@@ -478,7 +478,7 @@ def _as_table(v) -> list[list[str]]:
     rows = []
     for r in v:
         if isinstance(r, list) and len(r) >= 2:
-            rows.append([str(c).strip() for c in r[:3]])
+            rows.append([str(c).strip() for c in r])
     return rows
 
 
@@ -564,7 +564,9 @@ def normalize_doc(raw: dict | None, title: str, tech_stack: str | None = None) -
             if not (isinstance(g, dict) and str(g.get("name") or "").strip()):
                 continue
             modules = []
-            for m in g.get("modules") or []:
+            if not isinstance(g.get("modules"), list):
+                continue
+            for m in g["modules"]:
                 if isinstance(m, dict) and str(m.get("name") or "").strip():
                     note = str(m.get("note") or "").strip()
                     modules.append({

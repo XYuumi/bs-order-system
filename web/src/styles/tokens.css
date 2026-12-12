@@ -20,8 +20,8 @@ html.dark {
 
   --text: #e9e9ef;
   --text-2: #9a9aad;
-  --text-3: #73738c;
-  --text-4: #55556b;
+  --text-3: #9292a8;
+  --text-4: #87879e;
   --text-inverse: #0b0b0d;
 
   --brand: #5d87ff;
@@ -139,8 +139,8 @@ html.light {
 
   --text: #1f2740;
   --text-2: #5f6b85;
-  --text-3: #8a94a8;
-  --text-4: #aab2c2;
+  --text-3: #626e84;
+  --text-4: #687288;
   --text-inverse: #ffffff;
 
   --brand-weak: rgba(93, 135, 255, 0.1);

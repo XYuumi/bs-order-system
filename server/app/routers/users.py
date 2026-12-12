@@ -10,7 +10,7 @@ from ..models import User
 from ..schemas import UserCreateIn, UserUpdateIn
 from ..security import gen_api_key, hash_password
 from ..services.oplog import log_op
-from ..services.order_svc import normalize_project_type
+from ..services.order_svc import normalize_project_type, user_allowed_project_types
 
 router = APIRouter(prefix="/api", tags=["users"])
 
@@ -27,12 +27,20 @@ def user_view(user: User, *, reveal_key: bool = False) -> dict:
         "parent_id": user.parent_id,
         "commission_rate": float(user.commission_rate or 0),
         # 下发时归一为项目类型（历史存量可能是旧工种值 code/design/thesis）
-        "api_categories": [
-            t for t in (normalize_project_type(c) for c in (user.api_categories or "").split(",") if c) if t
-        ] or None,
+        "api_categories": user_allowed_project_types(user),
         "last_login_at": user.last_login_at,
         "created_at": user.created_at,
     }
+
+
+def _api_categories(values: list[str] | None) -> list[str]:
+    categories = set()
+    for value in values or []:
+        category = normalize_project_type(value)
+        if category is None:
+            raise HTTPException(status_code=400, detail="API 拉取类型无效，请重新选择项目类型")
+        categories.add(category)
+    return sorted(categories)
 
 
 def _validate_parent(db: Session, target: User, parent_id: int | None) -> User | None:
@@ -45,12 +53,13 @@ def _validate_parent(db: Session, target: User, parent_id: int | None) -> User |
     if not parent or parent.role != "agent" or not parent.is_active:
         raise HTTPException(status_code=400, detail="上级代理不存在或不是启用的代理")
     # 沿上级链上溯，防止环
-    cursor, depth = parent, 0
-    while cursor is not None and depth < 10:
-        if cursor.id == target.id:
+    cursor = parent
+    visited = {target.id}
+    while cursor is not None:
+        if cursor.id in visited:
             raise HTTPException(status_code=400, detail="不能形成上级代理循环")
+        visited.add(cursor.id)
         cursor = db.get(User, cursor.parent_id) if cursor.parent_id else None
-        depth += 1
     return parent
 
 
@@ -72,11 +81,8 @@ def create_user(
     if body.role != "agent" and (body.parent_id or body.commission_rate):
         raise HTTPException(status_code=400, detail="只有代理角色可以设置上级与抽成")
     api_cats = None
-    if body.role == "agent" and body.api_categories is not None and len(body.api_categories) > 0:
-        # 旧工种值归一为项目类型（code/design→program, thesis→thesis）
-        api_cats = ",".join(sorted({
-            t for t in (normalize_project_type(c) for c in body.api_categories) if t
-        })) or None
+    if body.role == "agent" and body.api_categories:
+        api_cats = ",".join(_api_categories(body.api_categories))
     user = User(
         username=body.username,
         password_hash=hash_password(body.password),
@@ -168,7 +174,7 @@ def update_user(
         if (body.role if body.role is not None else user.role) != "agent":
             raise HTTPException(status_code=400, detail="只有代理角色可以设置 API 拉取类型")
         # 旧工种值（code/design/thesis）归一为项目类型后保存；历史存量读取时同样归一
-        cats = sorted({t for t in (normalize_project_type(c) for c in (body.api_categories or [])) if t})
+        cats = _api_categories(body.api_categories)
         user.api_categories = ",".join(cats) if cats else None
         changes["api_categories"] = cats or "全部"
 

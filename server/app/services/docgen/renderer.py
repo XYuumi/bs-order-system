@@ -18,6 +18,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
+from .importer import _split_md_row
+
 BLUE = "4F81BD"
 HEADER_FILL = "D9E2F1"
 HEI = "黑体"
@@ -91,6 +93,11 @@ def _shade(cell, fill: str):
 
 
 def _table(doc: Document, headers: list[str], rows: list[list[str]], widths_cm: list[float]):
+    ncols = max((len(row) for row in rows), default=0)
+    if ncols > len(headers):
+        # 导入的表格有时有第四列（如约束、默认值），导出时也保留其内容。
+        headers = headers + [""] * (ncols - len(headers))
+        widths_cm = [sum(widths_cm) / ncols] * ncols
     table = doc.add_table(rows=1, cols=len(headers))
     table.style = "Table Grid"
     table.autofit = False
@@ -99,8 +106,9 @@ def _table(doc: Document, headers: list[str], rows: list[list[str]], widths_cm: 
     layout.set(qn("w:type"), "fixed")
     tbl_pr.append(layout)
 
+    header_cells = table.rows[0].cells
     for idx, (header, width) in enumerate(zip(headers, widths_cm)):
-        cell = table.rows[0].cells[idx]
+        cell = header_cells[idx]
         cell.width = Cm(width)
         cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
         _shade(cell, HEADER_FILL)
@@ -143,29 +151,6 @@ def _is_raw_heading(line: str) -> bool:
 _MD_TABLE_SEP_RE = re.compile(r"^\|(\s*:?-{2,}:?\s*\|)+$")
 
 
-def _split_md_row(line: str) -> list[str]:
-    body = line.strip()
-    if body.startswith("|"):
-        body = body[1:]
-    if body.endswith("|"):
-        body = body[:-1]
-    # 仅按未转义的 | 分列，再还原单元格内的 \|
-    cells, buf, escaped = [], [], False
-    for ch in body:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == "|":
-            cells.append(buf)
-            buf = []
-        else:
-            buf.append(ch)
-    cells.append(buf)
-    return ["".join(c).strip() for c in cells]
-
-
 def _parse_md_table(lines: list[str]) -> tuple[list[str], list[list[str]]] | None:
     """识别 Markdown 表格块（首行表头 + |---| 分隔行 + 数据行）；不合法返回 None。"""
     if len(lines) < 2 or not all(l.strip().startswith("|") for l in lines):
@@ -192,9 +177,7 @@ def _render_raw_body(doc: Document, raw_text: str) -> None:
             parsed = _parse_md_table(block)
             if parsed:
                 headers, rows = parsed
-                ncols = max(len(headers), *(len(r) for r in rows)) if rows else len(headers)
-                headers += [""] * (ncols - len(headers))
-                widths = [15.5 / ncols] * ncols
+                widths = [15.5 / len(headers)] * len(headers)
                 _table(doc, headers, rows, widths)
                 idx = j
                 continue

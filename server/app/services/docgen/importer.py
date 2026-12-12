@@ -326,7 +326,7 @@ def _table_name(line: str) -> str:
     如「9.1 用户表」「表名：user」「用户表结构如下：」→「用户表」「user」「用户表」。
     """
     name = _TABLE_PREFIX.sub("", _heading_text(line))
-    return re.sub(r"(?:结构)?(?:如下|所示)$", "", name).strip()[:60]
+    return re.sub(r"(?:结构)?(?:如下|所示)$", "", name).strip()
 
 
 def _is_noise(line: str) -> bool:
@@ -336,6 +336,7 @@ def _is_noise(line: str) -> bool:
 
 
 def _split_md_row(line: str) -> list[str]:
+    """只反转义表格分隔符和反斜杠，避免把路径中的反斜杠吞掉。"""
     body = line.strip()
     if body.startswith("|"):
         body = body[1:]
@@ -344,6 +345,8 @@ def _split_md_row(line: str) -> list[str]:
     cells, buf, esc = [], [], False
     for ch in body:
         if esc:
+            if ch not in ("\\", "|"):
+                buf.append("\\")
             buf.append(ch)
             esc = False
         elif ch == "\\":
@@ -353,6 +356,8 @@ def _split_md_row(line: str) -> list[str]:
             buf = []
         else:
             buf.append(ch)
+    if esc:
+        buf.append("\\")
     cells.append("".join(buf).strip())
     return cells
 
@@ -379,7 +384,7 @@ def skeleton_doc(title: str, mode: str = "imported") -> dict:
 def _new_module(ch: dict, name: str) -> dict:
     if not ch["functions"]["groups"]:
         ch["functions"]["groups"].append({"name": "功能需求", "modules": []})
-    module = {"name": name[:30], "points": []}
+    module = {"name": name, "points": []}
     ch["functions"]["groups"][-1]["modules"].append(module)
     return module
 
@@ -404,12 +409,12 @@ def _place_table(ch: dict, cur: str | None, rows: list[list[str]], table_name: s
             # 没有前置子标题时，只有表头本身像表名才拿来当表名（「字段名」这类通用表头不行）
             first = rows[0][0] if rows[0] else ""
             table_name = first if "表" in first else f"数据表{len(ch['database']['tables']) + 1}"
-        ch["database"]["tables"].append({"name": table_name[:60], "columns": rows})
+        ch["database"]["tables"].append({"name": table_name, "columns": rows})
         return table_name
     elif cur == "roles":
         for r in rows:
             if r and r[0]:
-                ch["roles"]["roles"].append({"name": r[0][:20], "points": [c for c in r[1:] if c]})
+                ch["roles"]["roles"].append({"name": r[0], "points": [c for c in r[1:] if c]})
     elif guess and _looks_like_stack_table(rows):
         ch["tech"]["stack_table"] = rows
     elif cur == "functions" and module is not None:
@@ -511,12 +516,12 @@ def text_to_doc(title: str, text: str) -> dict | None:
                 # 二级编号（5.1）→ 新分组；三级编号（5.1.1）→ 新模块
                 group = _is_group_heading(stripped)
                 if group:
-                    ch["functions"]["groups"].append({"name": group[:30], "modules": []})
+                    ch["functions"]["groups"].append({"name": group, "modules": []})
                     cur_module = None
                 else:
                     cur_module = _new_module(ch, sub)
             elif cur == "roles":
-                cur_role = {"name": sub[:20], "points": []}
+                cur_role = {"name": sub, "points": []}
                 ch["roles"]["roles"].append(cur_role)
             elif cur == "database":
                 # 记录子标题作为下一个数据库表的名称（如"9.1 用户表（sys_user）"）
@@ -530,7 +535,7 @@ def text_to_doc(title: str, text: str) -> dict | None:
 
         # 角色章节：短行（≤8字）且非编号/非列点 → 新角色名（如"巡检员"、"系统管理员"）
         if cur == "roles" and len(stripped) <= 8 and not _BULLET.match(stripped):
-            cur_role = {"name": stripped[:20], "points": []}
+            cur_role = {"name": stripped, "points": []}
             ch["roles"]["roles"].append(cur_role)
             i += 1
             continue
@@ -544,14 +549,14 @@ def text_to_doc(title: str, text: str) -> dict | None:
         elif cur == "roles":
             role_def = _role_def(stripped)
             if role_def and (cur_role is None or role_def[0] != cur_role["name"]):
-                cur_role = {"name": role_def[0][:20], "points": [role_def[1]]}  # 「角色名：职责」各成一个角色
+                cur_role = {"name": role_def[0], "points": [role_def[1]]}  # 「角色名：职责」各成一个角色
                 ch["roles"]["roles"].append(cur_role)
             elif role_def:
                 cur_role["points"].append(role_def[1])  # 同一角色的又一条定义
             elif cur_role is not None:
                 cur_role["points"].append(item)
             else:
-                cur_role = {"name": item[:20], "points": []}
+                cur_role = {"name": item, "points": []}
                 ch["roles"]["roles"].append(cur_role)
         elif cur == "functions":
             name_desc = _name_def(item)
@@ -714,7 +719,7 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
             _append_text(ch, label, raw)
         elif label == "roles.name":
             role_def = _role_def(item)
-            cur_role = {"name": (role_def[0] if role_def else _heading_text(raw))[:20],
+            cur_role = {"name": role_def[0] if role_def else _heading_text(raw),
                         "points": [role_def[1]] if role_def else []}
             ch["roles"]["roles"].append(cur_role)
             cur_item = "roles.point"
@@ -722,7 +727,7 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
             cur_item = label
             role_def = _role_def(item)
             if role_def and (cur_role is None or role_def[0] != cur_role["name"]):
-                cur_role = {"name": role_def[0][:20], "points": [role_def[1]]}  # 「角色名：职责」是在定义新角色
+                cur_role = {"name": role_def[0], "points": [role_def[1]]}  # 「角色名：职责」是在定义新角色
                 ch["roles"]["roles"].append(cur_role)
             else:
                 if cur_role is None:
@@ -730,7 +735,7 @@ def build_from_labels(title: str, text: str, labels: dict[int, str]) -> dict:
                     ch["roles"]["roles"].append(cur_role)
                 cur_role["points"].append(item)
         elif label == "functions.group":
-            ch["functions"]["groups"].append({"name": _heading_text(raw)[:30], "modules": []})
+            ch["functions"]["groups"].append({"name": _heading_text(raw), "modules": []})
             cur_module = None
             cur_item = "functions.point"
         elif label == "functions.module":

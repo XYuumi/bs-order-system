@@ -7,14 +7,14 @@
       <Icon icon="ri:search-line" class="gs-icon" />
       <input
         ref="inputEl" v-model="kw" class="gs-input"
-        placeholder="搜索订单，或输入页面名称…"
+        aria-label="搜索订单或页面" placeholder="搜索订单，或输入页面名称…"
         @input="onInput"
         @keydown.enter.prevent="onEnter"
         @keydown.down.prevent="move(1)"
         @keydown.up.prevent="move(-1)"
         @keydown.esc="close"
       >
-      <span class="gs-esc">ESC</span>
+      <button type="button" class="gs-esc" aria-label="关闭搜索" @click="close">{{ isMobile ? '取消' : 'ESC' }}</button>
     </div>
     <div ref="bodyEl" class="gs-body" v-loading="loading" element-loading-background="transparent">
       <div v-if="!kw.trim()" class="gs-block">
@@ -34,19 +34,19 @@
       <template v-else>
         <div class="gs-block">
           <p class="gs-sec-title">
-            订单 <span v-if="searched && !loading">{{ items.length }} 条结果</span>
+            订单 <span v-if="searched && !loading && !errorMsg">显示 {{ items.length }} 条</span>
           </p>
           <div v-if="errorMsg" class="gs-error">
             <Icon icon="ri:error-warning-line" />
             <span>{{ errorMsg }}</span>
           </div>
           <button
-            v-for="(it, i) in items" :key="it.id" class="gs-item"
+            v-for="(it, i) in items" :key="it.id" class="gs-item gs-order"
             :class="{ active: i === activeIdx }" :data-idx="i"
             @click="go(it)" @mousemove="activeIdx = i"
           >
             <span class="mono gs-id">{{ it.id }}</span>
-            <span class="gs-title">{{ it.title }}</span>
+            <span class="gs-title" :title="it.title">{{ it.title }}</span>
             <QualityBadge :name="it.quality.name" :color="it.quality.color" />
             <StatusTag :status="it.status" />
           </button>
@@ -74,7 +74,7 @@
         </div>
       </template>
     </div>
-    <div class="gs-foot">
+    <div v-if="!isMobile" class="gs-foot">
       <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
       <span><kbd>Enter</kbd> 打开</span>
       <span><kbd>Esc</kbd> 关闭</span>
@@ -133,7 +133,8 @@ const isMobile = ref(typeof window !== 'undefined' && window.matchMedia('(max-wi
 const commands = computed(() => {
   const q = kw.value.trim().toLowerCase()
   return COMMAND_LIST.filter((c) => {
-    if (c.roles && !c.roles.includes(auth.user?.role)) return false
+    const roles = router.resolve(c.path).meta.roles || c.roles
+    if (roles && !roles.includes(auth.user?.role)) return false
     if (!q) return true
     return `${c.label} ${c.alias || ''}`.toLowerCase().includes(q)
   })
@@ -182,18 +183,16 @@ async function fetchResults() {
   }
 }
 
-function onInput() {
+function onInput(event) {
   activeIdx.value = 0
   errorMsg.value = ''
   clearTimeout(timer)
   // 每次输入都让在途请求失效
   reqSeq += 1
-  if (!kw.value.trim()) {
-    items.value = []
-    searched.value = false
-    loading.value = false
-    return
-  }
+  items.value = []
+  searched.value = false
+  loading.value = false
+  if (event?.isComposing || !kw.value.trim()) return
   timer = setTimeout(fetchResults, 280)
 }
 
@@ -212,7 +211,8 @@ function move(step) {
   })
 }
 
-function onEnter() {
+function onEnter(event) {
+  if (event?.isComposing || loading.value) return
   if (!kw.value.trim()) {
     if (activeIdx.value >= 0 && commands.value[activeIdx.value]) runCommand(commands.value[activeIdx.value])
     return
@@ -248,6 +248,8 @@ watch(
       errorMsg.value = ''
       activeIdx.value = commands.value.length ? 0 : -1
       nextTick(() => inputEl.value?.focus())
+      items.value = []
+      searched.value = false
       if (kw.value.trim()) doSearch()
     } else {
       clearTimeout(timer)
@@ -283,6 +285,7 @@ onBeforeUnmount(() => {
   color: var(--text); font-size: 15px; min-width: 0;
 }
 .gs-esc {
+  background: transparent; cursor: pointer;
   font-size: 10px; color: var(--text-3); border: 1px solid var(--border-2);
   border-radius: 4px; padding: 1px 5px;
 }
@@ -330,12 +333,20 @@ onBeforeUnmount(() => {
   background: var(--card-2); font-family: var(--font-mono); font-size: 10px;
 }
 .gs-count { margin-left: auto; }
+@media (max-width: 640px) {
+  .gs-esc { min-height: 36px; padding: 0 8px; border: 0; font-size: 14px; color: var(--brand); }
+  .gs-order { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px 8px; padding: 10px; }
+  .gs-title { grid-column: 1 / -1; grid-row: 1; font-size: 14px; line-height: 1.5; white-space: normal;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+  .gs-id { font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; }
+  .gs-item { min-height: 44px; }
+}
 </style>
 <style>
 .gs-modal { border-radius: 14px !important; }
 .gs-modal .el-dialog__header { display: none; }
 .gs-modal .el-dialog__body { padding: 16px 20px 14px; }
-.gs-modal.is-fullscreen { border-radius: 0 !important; }
-.gs-modal.is-fullscreen .el-dialog__body { padding: 14px 14px 12px; height: 100vh; display: flex; flex-direction: column; }
+.gs-modal.is-fullscreen { border-radius: 0 !important; padding: 0; max-width: 100% !important; }
+.gs-modal.is-fullscreen .el-dialog__body { padding: 12px 14px; max-height: none; height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
 .gs-modal.is-fullscreen .gs-body { max-height: none; flex: 1; }
 </style>

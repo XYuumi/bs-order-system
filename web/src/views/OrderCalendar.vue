@@ -12,7 +12,7 @@
         <el-button @click="goToday">
           <Icon icon="ri:calendar-check-line" /> 回到本月
         </el-button>
-        <el-button type="primary" @click="router.push('/orders/create')">
+        <el-button v-if="auth.isAdmin || auth.isAgent" type="primary" @click="router.push('/orders/create')">
           <Icon icon="ri:add-line" /> 新建订单
         </el-button>
       </template>

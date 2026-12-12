@@ -40,15 +40,15 @@ function play() {
     display.value = String(props.target ?? '')
     return
   }
-  if (props.target === 0) {
-    display.value = fmt(0)
+  if (props.target === 0 || props.duration <= 0 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    display.value = fmt(props.target)
     return
   }
   frame = requestAnimationFrame(tick)
 }
 
 onMounted(play)
-watch(() => props.target, play)
+watch(() => [props.target, props.prefix, props.suffix, props.decimals, props.separator], play)
 onBeforeUnmount(() => cancelAnimationFrame(frame))
 </script>
 

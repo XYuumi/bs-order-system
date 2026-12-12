@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
+import tempfile
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,15 +16,15 @@ from sqlalchemy.orm import Session
 
 from ..config import (
     ALLOWED_EXTS, CHUNK_MAX_MB, CHUNK_MAX_PARTS, CHUNK_TTL_HOURS,
-    MAX_UPLOAD_MB, UPLOAD_DIR,
+    MAX_UPLOAD_MB,
 )
 from ..database import get_db
 from ..deps import get_current_user, require_admin, require_staff
 from ..models import ChunkUpload, OperationLog, Order, OrderFile, User
 from ..ratelimit import client_ip, rate_limit
 from ..services.deliver import DELIVER_CATEGORIES, make_token, parse_token, token_order_id
-from ..services.files_svc import download_response, file_stream, remove_stored_files, save_upload, thumb_path_for
-from ..services.notify_svc import push
+from ..services.files_svc import chunk_root, download_response, file_stream, remove_stored_files, save_upload, thumb_path_for
+from ..services.notify_svc import notify_file_uploaded, push
 from ..services.oplog import log_op
 from ..services.order_svc import can_access, can_download, can_manage_files, file_view
 from ..services.settings_svc import get_settings_map
@@ -30,8 +32,8 @@ from ..services.settings_svc import get_settings_map
 router = APIRouter(prefix="/api", tags=["files"])
 
 
-def _get_order(db: Session, order_id: str) -> Order:
-    order = db.get(Order, order_id)
+def _get_order(db: Session, order_id: str, *, lock: bool = False) -> Order:
+    order = db.get(Order, order_id, with_for_update=lock)
     if not order or order.is_deleted:
         raise HTTPException(status_code=404, detail="订单不存在")
     return order
@@ -61,13 +63,11 @@ def upload_file(
         uploader=user,
     )
     _log_upload(db, request, user, order, record, replaced)
-    db.commit()
-    # 替换已提交生效，这时才能删旧文件：上传中途失败时旧文件原样保留
-    remove_stored_files(db, replaced)
-    from ..services.notify_svc import notify_file_uploaded
     notify_file_uploaded(db, order, user.id, record.original_name, category,
                          replaced=[f.original_name for f in replaced])
     db.commit()
+    # 替换已提交生效，这时才能删旧文件：上传中途失败时旧文件原样保留
+    remove_stored_files(db, replaced)
     return _upload_response(record, replaced)
 
 
@@ -102,16 +102,6 @@ def _check_upload_permission(order: Order, user: User, category: str) -> None:
 # ==================== 分片上传（大文件断点续传） ====================
 
 CHUNK_SIZE = 5 * 1024 * 1024
-
-
-def _chunk_root(upload_id: str) -> Path:
-    if not (len(upload_id) == 32 and all(c in "0123456789abcdef" for c in upload_id)):
-        raise HTTPException(status_code=400, detail="非法的上传会话")
-    root = UPLOAD_DIR / ".chunks" / upload_id
-    resolved = root.resolve()
-    if ".." in str(root) or not str(resolved).startswith(str(UPLOAD_DIR.resolve())):
-        raise HTTPException(status_code=400, detail="非法的上传会话")
-    return resolved
 
 
 class ChunkUploadIn(BaseModel):
@@ -166,7 +156,7 @@ def create_chunk_upload(
         raise HTTPException(status_code=413, detail=f"分片数超过上限 {CHUNK_MAX_PARTS}")
 
     upload_id = uuid.uuid4().hex
-    root = _chunk_root(upload_id)
+    root = chunk_root(upload_id)
     root.mkdir(parents=True, exist_ok=True)
     row = ChunkUpload(
         id=upload_id,
@@ -182,7 +172,6 @@ def create_chunk_upload(
         expires_at=datetime.now() + timedelta(hours=max(CHUNK_TTL_HOURS, 1)),
     )
     db.add(row)
-    db.commit()
     log_op(db, "chunk_create", request=request, user=user, entity_type="order", entity_id=order.id,
            detail={"upload_id": upload_id, "size": body.size, "category": body.category})
     db.commit()
@@ -196,24 +185,47 @@ def chunk_upload_status(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    row = _session(db, order_id, upload_id, user)
+    order = _get_order(db, order_id)
+    row = _session(db, order.id, upload_id, user)
+    _check_upload_permission(order, user, row.category)
     return {
         "filename": row.original_name,
         "size": row.size,
-        "received": _received(row),
+        "received": _valid_parts(row, chunk_root(row.id)),
         "total_chunks": row.total_chunks,
         "expires_at": row.expires_at,
     }
 
 
-def _write_chunk(root: Path, index: int, data: bytes, size: int) -> int:
-    target = root / f"{index}.part"
-    current = sum(p.stat().st_size for p in root.glob("*.part") if p.is_file())
-    existing = target.stat().st_size if target.exists() else 0
-    if current - existing + len(data) > size:
-        raise HTTPException(status_code=413, detail="分片总大小超过声明大小")
-    target.write_bytes(data)
-    return len(data)
+def _part_size(row: ChunkUpload, index: int) -> int:
+    return min(row.chunk_size, row.size - index * row.chunk_size)
+
+
+def _valid_parts(row: ChunkUpload, root: Path) -> list[int]:
+    """以磁盘实际分片修正续传进度，避免丢失或截断的分片被客户端一直跳过。"""
+    valid = []
+    for index in _received(row):
+        if not 0 <= index < row.total_chunks:
+            continue
+        part = root / f"{index}.part"
+        try:
+            if not part.is_symlink() and part.is_file() and part.stat().st_size == _part_size(row, index):
+                valid.append(index)
+        except FileNotFoundError:
+            continue
+    return valid
+
+
+def _write_chunk(root: Path, index: int, data: bytearray) -> None:
+    # 重传中途失败时不能截断上次已经确认的有效分片。
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=root, delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+        os.replace(tmp.name, root / f"{index}.part")
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 @router.put("/orders/{order_id}/chunk-uploads/{upload_id}/{index}")
@@ -226,17 +238,28 @@ async def upload_chunk(
     db: Session = Depends(get_db),
 ):
     rate_limit(request, "chunk_put", f"{user.id}:{client_ip(request)}", limit=120, window_seconds=60)
+    # 先限量读取再进入同步事务。持行锁期间不等待客户端，也不在事件循环中等另一分片释放锁。
+    data = bytearray()
+    async for block in request.stream():
+        if len(data) + len(block) > CHUNK_SIZE:
+            raise HTTPException(status_code=413, detail="分片超过大小限制")
+        data.extend(block)
+    return await run_in_threadpool(_store_chunk, db, user, order_id, upload_id, index, data)
+
+
+def _store_chunk(db: Session, user: User, order_id: str, upload_id: str, index: int, data: bytearray):
     order = _get_order(db, order_id)
     # 行锁串行化同一会话的 received 读-改-写：并行传分片时防止后提交者覆盖前者的序号
     row = _session(db, order.id, upload_id, user, lock=True)
     _check_upload_permission(order, user, row.category)
     if index < 0 or index >= row.total_chunks:
         raise HTTPException(status_code=400, detail="非法分片序号")
-    data = await request.body()
-    if not data or len(data) > CHUNK_SIZE + 1024 * 1024:
-        raise HTTPException(status_code=400, detail="分片大小非法")
-    root = _chunk_root(upload_id)
-    await run_in_threadpool(_write_chunk, root, index, data, row.size)
+    expected = _part_size(row, index)
+    if len(data) > expected:
+        raise HTTPException(status_code=413, detail="分片超过声明大小")
+    if len(data) != expected:
+        raise HTTPException(status_code=400, detail=f"分片不完整，应上传 {expected} 字节")
+    _write_chunk(chunk_root(row.id), index, data)
     received = sorted(set(_received(row)) | {index})
     row.received = json.dumps(received)
     db.commit()
@@ -254,22 +277,20 @@ def finish_chunk_upload(
     order = _get_order(db, order_id)
     row = _session(db, order.id, upload_id, user, lock=True)
     _check_upload_permission(order, user, row.category)
-    root = _chunk_root(upload_id)
-    received = set(_received(row))
-    missing = [i for i in range(row.total_chunks) if i not in received]
+    root = chunk_root(row.id)
+    received = _valid_parts(row, root)
+    missing = row.total_chunks - len(received)
     if missing:
-        raise HTTPException(status_code=400, detail=f"分片不完整，缺少 {len(missing)} 个分片")
-    parts = sorted((int(p.stem), p) for p in root.glob("*.part") if p.stem.isdigit())
-    total = sum(p.stat().st_size for _, p in parts)
-    if total != row.size:
-        raise HTTPException(status_code=400, detail=f"分片大小不符：已收 {total} / 应收 {row.size} 字节")
+        raise HTTPException(status_code=400, detail=f"分片不完整，缺少 {missing} 个分片")
 
     merged_tmp = Path(root) / f"merged-{uuid.uuid4().hex}.tmp"
     try:
         with merged_tmp.open("wb") as out:
-            for _, part in parts:
-                with part.open("rb") as src:
+            for index in received:
+                with (root / f"{index}.part").open("rb") as src:
                     shutil.copyfileobj(src, out, length=1024 * 1024)
+            if out.tell() != row.size:
+                raise HTTPException(status_code=400, detail="分片合并大小不符，请重试")
         with merged_tmp.open("rb") as stream:
             record, replaced = save_upload(
                 db,
@@ -282,7 +303,6 @@ def finish_chunk_upload(
                 uploader=user,
             )
         _log_upload(db, request, user, order, record, replaced, chunked=True)
-        from ..services.notify_svc import notify_file_uploaded
         notify_file_uploaded(db, order, user.id, record.original_name, row.category,
                              replaced=[f.original_name for f in replaced])
         db.delete(row)
@@ -401,7 +421,7 @@ def revoke_deliver_link(
     db: Session = Depends(get_db),
 ):
     """撤销该订单的全部历史交付链接（版本递增，旧链接立即失效）。"""
-    order = _get_order(db, order_id)
+    order = _get_order(db, order_id, lock=True)
     order.deliver_token_version = int(order.deliver_token_version or 0) + 1
     log_op(db, "deliver_link_revoke", request=request, user=admin, entity_type="order", entity_id=order.id,
            detail={"version": order.deliver_token_version})
@@ -432,12 +452,12 @@ def deliver_stats(
     return {"views": counts.get("deliver_view", 0), "downloads": counts.get("deliver_download", 0)}
 
 
-def _deliver_order(db: Session, token: str) -> Order | None:
+def _deliver_order(db: Session, token: str, *, lock: bool = False) -> Order | None:
     """先提取订单号加载版本，再按当前版本验签；撤销后的旧 token 立即失效。"""
     oid = token_order_id(token)
     if not oid:
         return None
-    order = db.get(Order, oid)
+    order = db.get(Order, oid, with_for_update=lock)
     if not order or order.is_deleted:
         return None
     if not parse_token(token, expire_days=_deliver_expire_days(db), version=order.deliver_token_version):
@@ -492,7 +512,8 @@ def deliver_accept(
 ):
     """客户确认验收：留时间戳与 IP（一次性），代理与平台经通知实时得知。"""
     rate_limit(request, "deliver_accept", client_ip(request), 10, 60)
-    order = _deliver_order(db, token)
+    # 验收和撤销按订单串行化，避免验签通过后链接被撤销仍写入验收记录。
+    order = _deliver_order(db, token, lock=True)
     if not order:
         raise HTTPException(status_code=404, detail="交付链接不存在或已失效")
 
@@ -528,9 +549,7 @@ def accept_revoke(
     from ..deps import require_password_confirm
 
     require_password_confirm(request, admin)
-    order = db.get(Order, order_id)
-    if not order or order.is_deleted:
-        raise HTTPException(status_code=404, detail="订单不存在")
+    order = _get_order(db, order_id, lock=True)
     if not order.customer_accepted_at:
         raise HTTPException(status_code=400, detail="该订单尚未验收")
     order.customer_accepted_at = None
@@ -576,7 +595,6 @@ def order_receipt_pdf(
     db: Session = Depends(get_db),
 ):
     """交付验收单 PDF：订单信息、交付时间线、文件清单与防伪验证码（非 admin 不含真实价/倍率）。"""
-    import tempfile
     from urllib.parse import quote
 
     from fastapi.responses import FileResponse

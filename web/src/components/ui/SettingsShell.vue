@@ -196,9 +196,13 @@ function isActive(path) {
 @media (max-width: 768px) {
   .settings-shell { gap: 12px; }
   .settings-body { padding: 14px; }
-  .settings-tab { height: 32px; padding: 0 11px; font-size: 12.5px; }
+  .settings-subnav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .settings-tab { height: 36px; justify-content: center; gap: 4px; padding: 0; font-size: 12.5px; }
   .settings-body :deep(.settings-section) { padding: 14px; }
   .settings-body :deep(.settings-section-head) { margin-bottom: 12px; }
   .settings-body :deep(.settings-actions) { margin-top: 12px; }
+}
+@media (max-width: 360px) {
+  .settings-tab .iconify { display: none; }
 }
 </style>

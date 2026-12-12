@@ -73,13 +73,13 @@
             <Icon icon="ri:add-line" />
             <span>新建订单</span>
           </button>
-          <button class="tb-search" title="全局搜索 (Ctrl+K)" @click="openSearch">
+          <button class="tb-search" aria-label="全局搜索" title="全局搜索 (Ctrl+K)" @click="openSearch">
             <Icon icon="ri:search-line" class="ts-icon" />
             <span class="ts-text">搜索</span>
             <span class="ts-kbd">Ctrl K</span>
           </button>
           <button
-            class="tb-icon-btn" :class="isFullscreen ? 'art-hover-shrink' : 'art-hover-expand'"
+            class="tb-icon-btn fullscreen-btn" :class="isFullscreen ? 'art-hover-shrink' : 'art-hover-expand'"
             :title="isFullscreen ? '退出全屏' : '全屏'" @click="toggleFullscreen"
           >
             <Icon :icon="isFullscreen ? 'ri:fullscreen-exit-line' : 'ri:fullscreen-fill'" />
@@ -88,11 +88,9 @@
           <button class="tb-icon-btn art-hover-shake chat-btn" title="站内私信" @click="chatOpen = true">
             <Icon icon="ri:message-3-line" />
             <span v-if="chatUnread" class="chat-badge">{{ chatUnread > 99 ? '99+' : chatUnread }}</span>
-            <span v-else class="chat-dot art-dot-breathe" />
           </button>
           <button class="tb-icon-btn art-hover-shake bot-btn" title="毕设助手（AI）" @click="botOpen = true">
             <Icon icon="ri:robot-2-fill" />
-            <span class="bot-dot art-dot-breathe" />
           </button>
           <button
             class="tb-icon-btn art-hover-up" :title="themeStore.isDark ? '切换亮色' : '切换暗色'"
@@ -601,11 +599,6 @@ onUnmounted(() => {
 }
 
 .bot-btn, .chat-btn { position: relative; }
-.bot-dot, .chat-dot {
-  position: absolute; top: 5px; right: 5px;
-  width: 6px; height: 6px; border-radius: 50%;
-  background: var(--success);
-}
 .chat-badge {
   position: absolute; top: 0; right: -1px;
   min-width: 15px; height: 15px; padding: 0 4px;
@@ -713,14 +706,21 @@ onUnmounted(() => {
   .sidebar-mask { position: fixed; inset: 0; background: var(--overlay); backdrop-filter: blur(2px); z-index: 55; }
   .content { padding: 12px 12px 24px; max-width: none; }
   .tb-breadcrumb { display: none; }
-  .tb-search { display: none !important; }
+  .tb-search { width: 36px; padding: 0; justify-content: center; color: var(--text-2); }
+  .ts-icon { font-size: 18px; }
+  .ts-text { display: none; }
   .tb-quick span { display: none; }
   .tb-quick { width: 34px; padding: 0; justify-content: center; }
 }
 @media (max-width: 640px) {
   .topbar { padding: 0 10px; }
   .tb-right { gap: 4px; }
-  .tb-icon-btn { width: 32px; height: 32px; font-size: 18px; }
+  .fullscreen-btn { display: none; }
+  .tb-icon-btn, .tb-quick, .tb-search { width: 36px; height: 36px; font-size: 18px; }
+}
+@media (max-width: 360px) {
+  .tb-right { gap: 2px; }
+  .tb-icon-btn, .tb-quick, .tb-search { width: 32px; }
 }
 </style>
 

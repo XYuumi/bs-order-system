@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from decimal import Decimal
 
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from ..models import Order, OrderFile, StatusRevertRequest, User
 from .order_no import custom_order_no, next_order_no
-from .pricing import compute_prices, get_quality_by_code
+from .pricing import compute_prices, get_quality_by_code, money
 
 
 def default_deadline() -> date:
@@ -19,12 +18,15 @@ def default_deadline() -> date:
     return date(y, m, min(today.day, last_day))
 
 
-def order_query(db: Session):
+def order_query(db: Session, *, streaming: bool = False):
+    # MySQL 的流式游标未读完时不能在同一连接发起另一条查询。
+    # 导出用单条 JOIN 加载这四个多对一关系，保留其他场景原有的加载与锁范围。
+    load = joinedload if streaming else selectinload
     return db.query(Order).filter(Order.is_deleted == False).options(  # noqa: E712
-        selectinload(Order.quality),
-        selectinload(Order.agent),
-        selectinload(Order.assignee),
-        selectinload(Order.creator),
+        load(Order.quality),
+        load(Order.agent),
+        load(Order.assignee),
+        load(Order.creator),
     )
 
 
@@ -229,9 +231,11 @@ LEGACY_CATEGORY_MAP = {"code": "program", "design": "program", "thesis": "thesis
 
 def normalize_project_type(value: str | None, legacy_category: str | None = None) -> str | None:
     """项目类型归一：新值直取；旧工种值映射；都无则 None（未设置，按纯程序设计对待）。"""
+    value = value.strip() if isinstance(value, str) else ""
     if value in PROJECT_TYPES:
         return value
-    return LEGACY_CATEGORY_MAP.get((legacy_category or "").strip()) if legacy_category else None
+    # api_categories 的历史记录直接保存旧工种名，读取时没有第二个入参。
+    return LEGACY_CATEGORY_MAP.get(value) or LEGACY_CATEGORY_MAP.get((legacy_category or "").strip())
 
 
 def derive_category(project_type: str | None) -> str:
@@ -262,7 +266,7 @@ def create_order(
     owner_price_override: float | None = None,
     order_no: str | None = None,
 ) -> Order:
-    """创建订单：取号 → 计价 → 落库。调用方负责 log 与 commit。
+    """创建订单：计价 → 取号 → 落库。调用方负责 log 与 commit。
 
     order_no 传入自定义编号（导入历史项目保留原编号）时跳过自动取号，
     留空则按天自动生成 YYMMDD-NNN。
@@ -277,22 +281,24 @@ def create_order(
     if deadline is None:
         deadline = default_deadline()
 
+    owner_price, agent_price, multiplier = compute_prices(db, quality)
+    if owner_price_override is not None:
+        owner_price = money(owner_price_override)
+        # 创建/Excel 导入必须与更新路径同口径：真实价为正且不得低于代理价，避免负毛利。
+        # 例外：代理（销售/同行）自填成交价不受写手价下限约束——亏单与否由管理员自行权衡。
+        if owner_price <= 0:
+            raise ValueError("成交价必须大于 0")
+        if owner_price < agent_price and not (
+            creator.role == "agent" and agent_user and agent_user.id == creator.id
+        ):
+            raise ValueError(f"真实价不能低于代理价（¥{agent_price}）")
+
+    # MySQL 的取号计数器独立提交，避免非法报价也消耗编号。
     custom_no = (order_no or "").strip()
     if custom_no:
         order_no, seq, order_date = custom_order_no(db, custom_no)
     else:
         order_no, seq, order_date = next_order_no(db)
-    owner_price, agent_price, multiplier = compute_prices(db, quality)
-    if owner_price_override is not None:
-        owner_price = round(Decimal(str(owner_price_override)), 2)
-        # 创建/Excel 导入必须与更新路径同口径：真实价为正且不得低于代理价，避免负毛利。
-        # 例外：代理（销售/同行）自填成交价不受写手价下限约束——亏单与否由管理员自行权衡。
-        if owner_price <= 0:
-            raise ValueError("成交价必须大于 0")
-        if owner_price < Decimal(str(agent_price)) and not (
-            agent_user and agent_user.id == creator.id
-        ):
-            raise ValueError(f"真实价不能低于代理价（¥{agent_price}）")
 
     order = Order(
         id=order_no,
@@ -409,4 +415,5 @@ def user_allowed_project_types(user: User) -> list[str] | None:
         mapped = normalize_project_type(part.strip())
         if mapped and mapped not in types:
             types.append(mapped)
-    return types or None
+    # 非空配置若全是未知旧值，不能误当成“未配置”（无限制）。
+    return types

@@ -407,6 +407,8 @@ def _tool_update_order(db, user, args, request):
         if args.get(field) is not None:
             changes[col] = args[field]
     if args.get("deadline"):
+        if order.status == "cancelled":
+            return {"error": "已取消订单不能调整交期"}
         dl = _parse_date(args["deadline"])
         if dl is None:
             return {"error": f"截止日期「{args['deadline']}」无法识别，请用 YYYY-MM-DD 格式"}
@@ -604,17 +606,16 @@ def _tool_list_qualities(db, user):
             item["owner_price"] = float(owner_p)
         items.append(item)
     return {"qualities": items,
-            "note": "owner_price 仅管理员可见；agent_price 为写手/代理价格口径"}
+            "note": "owner_price 为成交价，agent_price 为写手价；按当前账号权限展示"}
 
 
 def _tool_get_settlement(db, user, args):
     from ..routers.stats import _month_range
 
-    month = (args.get("month") or datetime.now().strftime("%Y-%m")).strip()
-    try:
-        start, end = _month_range(month)
-    except Exception:  # noqa: BLE001
-        return {"error": f"月份格式应为 YYYY-MM"}
+    month = str(args.get("month") or datetime.now().strftime("%Y-%m")).strip()
+    start, end = _month_range(month)
+    if start is None or end is None:
+        return {"error": "月份格式应为 YYYY-MM"}
     q = order_query(db).filter(Order.status.in_(CLOSED_STATUSES), Order.closed_at >= start, Order.closed_at < end)
     agents_scope: list[User]
     if user.role == "agent":
@@ -638,7 +639,7 @@ def _tool_get_settlement(db, user, args):
     return {"month": month,
             "agents": [{"name": v["name"], "closed": v["count"], "amount": round(v["total"], 2)}
                        for v in own.values() if v["count"]],
-            "note": "金额口径随角色：管理员为真实价，代理为代理价"}
+            "note": "金额按已结单成交价汇总，含售后订单"}
 
 
 def _tool_list_users(db, user, args):

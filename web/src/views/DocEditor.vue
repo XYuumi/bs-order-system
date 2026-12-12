@@ -33,7 +33,7 @@
           <span v-if="isDirty" class="dirty-tag">未保存</span>
         </div>
         <div class="eh-actions">
-          <el-button @click="download"><Icon icon="ri:download-2-line" /> 下载 Word</el-button>
+          <el-button :disabled="saving || aiRevising" @click="download"><Icon icon="ri:download-2-line" /> 下载 Word</el-button>
           <el-button v-if="!isRaw" plain type="primary" :loading="aiRevising" :disabled="saving" @click="aiDialogVisible = true">
             <Icon icon="ri:magic-line" /> AI 修改
           </el-button>
@@ -44,7 +44,7 @@
       </div>
 
       <!-- 原文直用（解析不成九章时的兜底）：仅提供纯文本修正，不做结构化改写 -->
-      <div v-if="isRaw" class="editor-body editor-body-raw">
+      <div v-if="isRaw" :inert="saving || aiRevising" class="editor-body editor-body-raw">
         <div class="page-card raw-card">
           <div class="raw-head">
             <h3>需求书原文</h3>
@@ -62,7 +62,7 @@
         </div>
       </div>
 
-      <div v-else class="editor-body">
+      <div v-else :inert="saving || aiRevising" class="editor-body">
         <div class="page-card chapter-nav">
           <div
             v-for="(c, i) in chapterList" :key="c.key"
@@ -199,7 +199,8 @@
     <el-dialog
       v-model="aiDialogVisible"
       title="AI 修改需求书"
-      width="560px"
+      width="min(560px, 94vw)"
+      :show-close="!aiRevising"
       :close-on-click-modal="!aiRevising"
       :close-on-press-escape="!aiRevising"
       @closed="aiInstruction = ''"
@@ -243,7 +244,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 
 import { Icon } from '@iconify/vue'
 import http from '../api'
@@ -323,22 +324,31 @@ function updateActiveFromScroll() {
 }
 
 // ===== 数据加载 =====
+let docSeq = 0
 async function loadDoc(id) {
+  const seq = ++docSeq
+  aiDialogVisible.value = false
+  aiInstruction.value = ''
+  saving.value = false
+  aiRevising.value = false
   loading.value = true
   doc.value = null
   savedSnapshot.value = ''
   activeKey.value = 'goal'
   try {
     const data = await http.get(`/orders/${id}/requirement`)
+    if (seq !== docSeq) return
     doc.value = data.document
-    await nextTick()
     markSaved()
-    updateActiveFromScroll()
-  } catch {
-    ElMessage.warning('尚未生成需求书，请先在订单详情页生成')
+    loading.value = false
+    await nextTick()
+    if (seq === docSeq) updateActiveFromScroll()
+  } catch (err) {
+    if (seq !== docSeq) return
+    if (err?.response?.status === 404) ElMessage.warning('尚未生成需求书，请先在订单详情页生成')
     router.replace(`/orders/${id}`)
   } finally {
-    loading.value = false
+    if (seq === docSeq) loading.value = false
   }
 }
 
@@ -346,33 +356,36 @@ async function loadDoc(id) {
 watch(
   () => route.params.id,
   (id, oldId) => {
-    if (!id || id === oldId || !auth.isStaffView) return
+    if (!id || id === oldId || (!auth.isStaffView && !auth.isAgent)) return
     loadDoc(id)
   },
 )
 
 // ===== 保存 / 下载 =====
 async function save() {
-  if (saving.value) return
+  if (saving.value || aiRevising.value || !doc.value) return
+  const seq = docSeq
   saving.value = true
   try {
     const data = await http.put(`/orders/${orderId.value}/requirement`, { document: doc.value }, { timeout: 60000 })
+    if (seq !== docSeq) return
     doc.value = data.document
-    await nextTick()
     markSaved()
     ElMessage.success('已保存，可随时下载最新 Word')
   } finally {
-    saving.value = false
+    if (seq === docSeq) saving.value = false
   }
 }
 
 function download() {
+  if (isDirty.value) return ElMessage.info('请先保存修改，再下载最新 Word')
   window.open(`/api/orders/${orderId.value}/requirement/docx`, '_blank')
 }
 
 // ===== AI 按建议修订 =====
 async function applyAiRevise() {
-  if (aiRevising.value) return
+  if (aiRevising.value || saving.value || !doc.value) return
+  const seq = docSeq
   const text = aiInstruction.value.trim()
   if (text.length < 2) {
     ElMessage.warning('请先描述想要的修改')
@@ -386,8 +399,10 @@ async function applyAiRevise() {
       { instruction: text, document: doc.value },
       { timeout: 300000 },
     )
+    if (seq !== docSeq) return
     doc.value = data.document
     await nextTick()
+    if (seq !== docSeq) return
     aiDialogVisible.value = false
     aiInstruction.value = ''
     jump('goal')
@@ -395,7 +410,7 @@ async function applyAiRevise() {
   } catch {
     /* 错误由 axios 拦截器统一提示，文档保持原样 */
   } finally {
-    aiRevising.value = false
+    if (seq === docSeq) aiRevising.value = false
   }
 }
 
@@ -406,7 +421,7 @@ function handleBeforeUnload(e) {
   e.returnValue = ''
 }
 
-onBeforeRouteLeave(async () => {
+async function confirmLeave() {
   if (!isDirty.value) return true
   try {
     await ElMessageBox.confirm('当前修改尚未保存，确定离开吗？', '未保存的修改', {
@@ -418,7 +433,10 @@ onBeforeRouteLeave(async () => {
   } catch {
     return false
   }
-})
+}
+
+onBeforeRouteLeave(confirmLeave)
+onBeforeRouteUpdate((to, from) => to.params.id === from.params.id || confirmLeave())
 
 onMounted(() => {
   window.addEventListener('scroll', updateActiveFromScroll, { passive: true })
@@ -433,6 +451,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  ++docSeq
   window.removeEventListener('scroll', updateActiveFromScroll)
   window.removeEventListener('beforeunload', handleBeforeUnload)
 })
@@ -512,7 +531,10 @@ onBeforeUnmount(() => {
 .sk-chapter { height: 170px; border-radius: var(--radius-lg); }
 
 @media (max-width: 900px) {
-  .editor-body { flex-direction: column; }
+  .editor-body { flex-direction: column; align-items: stretch; }
+  .chapter-card { min-width: 0; overflow-x: auto; }
+  .eh-actions .el-button { margin-left: 0; }
+  .raw-head, .block-head { flex-wrap: wrap; }
   .chapter-nav {
     width: 100%; position: sticky;
     top: calc(var(--topbar-h) + var(--tabs-h) + 6px);
@@ -527,6 +549,6 @@ onBeforeUnmount(() => {
   .struct-row { flex-wrap: wrap; }
   .sk-nav { flex-direction: row; width: 100%; min-height: 48px; }
   .sk-nav-line { width: 96px; height: 30px; flex-shrink: 0; }
-  .doc-title { max-width: 100%; white-space: normal; }
+  .doc-title { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 }
 </style>

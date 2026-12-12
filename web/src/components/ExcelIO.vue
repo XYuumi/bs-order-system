@@ -19,7 +19,8 @@
 
   <el-dialog
     v-model="visible" :title="kind === 'orders' ? '批量导入订单' : '批量导入客户'"
-    width="680px" destroy-on-close @closed="reset"
+    width="min(680px, 94vw)" destroy-on-close @close="reset"
+    :show-close="!importing" :close-on-click-modal="!importing" :close-on-press-escape="!importing"
   >
     <div class="excel-tip">
       <Icon icon="ri:information-line" />
@@ -32,14 +33,14 @@
     </div>
 
     <el-upload
-      ref="uploadRef" drag :auto-upload="false" :limit="1" accept=".xlsx"
+      ref="uploadRef" :disabled="importing" drag :auto-upload="false" :limit="1" accept=".xlsx"
       :on-change="onFileChange" :on-exceed="onExceed" :on-remove="onRemove"
       class="excel-upload"
     >
       <Icon icon="ri:file-excel-2-line" class="excel-upload-icon" />
       <div class="el-upload__text">拖拽文件到此处，或 <em>点击选择</em></div>
       <template #tip>
-        <div class="el-upload__tip">按导入模板的表头填写；导出的 Excel 也可改完再导回。</div>
+        <div class="el-upload__tip">请按模板表头填写。导入会新增记录，重复导入前请核对已有数据。</div>
       </template>
     </el-upload>
 
@@ -50,7 +51,7 @@
 
     <div v-else-if="result" class="excel-result">
       <div class="excel-summary">
-        <span class="ok">可导入 {{ result.valid ?? result.created ?? 0 }} 行</span>
+        <span class="ok">{{ result.dry_run ? '可导入' : '已导入' }} {{ result.valid ?? result.created ?? 0 }} 行</span>
         <span v-if="result.total != null" class="muted">共 {{ result.total }} 行</span>
         <span v-if="failedRows.length" class="bad">失败 {{ failedRows.length }} 行</span>
         <span v-if="result.preview_truncated" class="muted">预览仅显示前 50 行</span>
@@ -58,6 +59,7 @@
 
       <el-table v-if="previewRows.length" :data="previewRows" size="small" max-height="240" border>
         <el-table-column prop="row" label="行号" width="64" />
+        <el-table-column v-if="kind === 'orders'" prop="order_no" label="单号" width="116" show-overflow-tooltip />
         <el-table-column
           v-if="kind === 'orders'" prop="title" label="标题" min-width="150" show-overflow-tooltip
         />
@@ -88,12 +90,12 @@
     </div>
 
     <template #footer>
-      <el-button @click="visible = false">取消</el-button>
-      <el-button :disabled="!file" :loading="checking" @click="dryRun">校验预览</el-button>
+      <el-button :disabled="importing" @click="visible = false">取消</el-button>
+      <el-button :disabled="!file || importing" :loading="checking" @click="dryRun">校验预览</el-button>
       <el-button
         type="primary" :disabled="!canImport" :loading="importing" @click="doImport"
       >
-        确认导入{{ result?.valid ? `（${result.valid} 行）` : '' }}
+        确认导入{{ result?.dry_run && result.valid ? `（${result.valid} 行）` : '' }}
       </el-button>
     </template>
   </el-dialog>
@@ -149,8 +151,15 @@ function exportXlsx() {
 }
 
 function onFileChange(uploadFile) {
+  if (importing.value || !visible.value) return
+  onRemove()
   file.value = uploadFile.raw || null
-  result.value = null
+  if (file.value?.size > 10 * 1024 * 1024) {
+    ElMessage.warning('文件超过 10 MB，请拆分后导入')
+    file.value = null
+    uploadRef.value?.clearFiles()
+    return
+  }
   if (file.value && !/\.xlsx$/i.test(file.value.name || '')) {
     ElMessage.warning('仅支持 .xlsx 文件，请另存为 .xlsx 后再上传')
     file.value = null
@@ -161,16 +170,16 @@ function onFileChange(uploadFile) {
 }
 
 function onExceed(files) {
+  if (importing.value) return
+  onRemove()
   uploadRef.value?.clearFiles()
   const raw = files?.[0]
-  if (raw) {
-    file.value = raw
-    result.value = null
-    dryRun()
-  }
+  if (raw) uploadRef.value?.handleStart(raw)
 }
 
 function onRemove() {
+  ++checkSeq
+  checking.value = false
   file.value = null
   result.value = null
 }
@@ -183,46 +192,56 @@ async function submit(dryRunFlag) {
   return http.post(`/excel/${props.kind}/import`, fd, { timeout: 0 })
 }
 
+// 换文件或关闭弹窗后，旧校验结果不能解锁新文件的导入按钮。
+let checkSeq = 0
 async function dryRun() {
-  if (!file.value || checking.value) return
+  if (!file.value || importing.value) return
+  const seq = ++checkSeq
+  const checkedFile = file.value
   checking.value = true
   result.value = null
   try {
     const data = await submit(true)
+    if (seq !== checkSeq || checkedFile !== file.value) return
     result.value = data
     if (data.failed?.length) ElMessage.warning(`有 ${data.failed.length} 行未通过校验`)
     else ElMessage.success(`校验通过，可导入 ${data.valid} 行`)
   } catch (e) {
+    if (seq !== checkSeq || checkedFile !== file.value) return
     result.value = null
     const detail = e?.response?.data?.detail
     if (detail) ElMessage.error(detail)
   } finally {
-    checking.value = false
+    if (seq === checkSeq) checking.value = false
   }
 }
 
 async function doImport() {
-  if (!file.value || importing.value) return
+  if (!canImport.value) return
   importing.value = true
   try {
     const data = await submit(false)
     result.value = { ...data, valid: data.created, preview: [] }
+    if (data.created > 0) {
+      file.value = null
+      uploadRef.value?.clearFiles()
+    }
     if (data.created > 0) ElMessage.success(`成功导入 ${data.created} 行`)
     if (data.failed?.length) ElMessage.warning(`${data.failed.length} 行导入失败，详见列表`)
     if (data.created > 0) emit('imported')
     if (!data.failed?.length) visible.value = false
   } catch (e) {
-    const detail = e?.response?.data?.detail
-    if (detail) ElMessage.error(detail)
+    result.value = null
+    if (!e?.response || e.response.status >= 500) {
+      ElMessage.warning('未能确认导入结果，请先核对列表，避免重复导入')
+    }
   } finally {
     importing.value = false
   }
 }
 
 function reset() {
-  file.value = null
-  result.value = null
-  checking.value = false
+  onRemove()
   importing.value = false
   uploadRef.value?.clearFiles()
 }
@@ -256,5 +275,6 @@ function reset() {
 }
 .excel-failed-title { font-size: 13px; font-weight: 600; color: var(--el-color-danger); margin-bottom: 6px; }
 .excel-failed-row { display: flex; gap: 10px; font-size: 12px; line-height: 1.9; color: var(--el-text-color-regular); }
+.excel-failed-row { overflow-wrap: anywhere; }
 .excel-failed-row .row-no { flex: none; color: var(--el-color-danger); font-weight: 600; }
 </style>

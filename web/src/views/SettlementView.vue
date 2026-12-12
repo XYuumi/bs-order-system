@@ -184,7 +184,7 @@
             <span v-else class="text-3">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="已结单代理价" width="130" align="right">
+        <el-table-column label="已结单成交价" width="130" align="right">
           <template #default="{ row }"><b class="price">¥{{ row.own_total }}</b></template>
         </el-table-column>
         <el-table-column label="收到下级抽成" width="124" align="right">

@@ -2,12 +2,13 @@
 
 用法（server 目录）：
   .venv/Scripts/python.exe scripts/restore_backup.py [备份文件名或路径]
-不传参数时自动选取 backups/ 下最新备份。
+默认仅预检，不传路径时检查 BACKUP_DIR 的最新备份。写入必须指定文件、--apply 和 --confirm-db 库名。
 恢复前会自动为当前数据库生成一份加密快照；只清理/恢复备份中存在的表，
 按外键子表先删、父表先插的顺序执行。表名只来自 SQLAlchemy 模型白名单。
 """
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from datetime import date, datetime
@@ -16,14 +17,13 @@ from pathlib import Path
 
 sys.path.insert(0, ".")
 
-from sqlalchemy import MetaData  # noqa: E402
+from sqlalchemy import MetaData, select, text  # noqa: E402
 
-from app.config import BASE_DIR  # noqa: E402
+from app.config import BACKUP_DIR, DB_NAME  # noqa: E402
 from app.database import SessionLocal, engine  # noqa: E402
 from app.models import Base  # noqa: E402
-from app.services.backup_svc import backup_now, read_backup_payload  # noqa: E402
+from app.services.backup_svc import _backup_files, backup_now, read_backup_payload  # noqa: E402
 
-BACKUP_DIR = (BASE_DIR / "server" / "backups").resolve()
 SAFE_TABLE_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 
@@ -45,13 +45,10 @@ def _coerce(value, column):
 
 
 def _latest_backup() -> Path:
-    files = sorted(
-        p for p in BACKUP_DIR.glob("bs-backup-*")
-        if p.is_file() and p.resolve().is_relative_to(BACKUP_DIR)
-    )
+    files = _backup_files(BACKUP_DIR)
     if not files:
         raise RuntimeError("backups 目录中没有备份文件")
-    return files[-1]
+    return files[0]
 
 
 def _read_external(path: Path) -> dict:
@@ -81,21 +78,25 @@ def _model_map() -> dict[str, type]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) > 1:
-        path = Path(argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", nargs="?", help="备份文件，默认只读预检最新备份")
+    parser.add_argument("--apply", action="store_true", help="覆盖目标库中备份所含表的数据")
+    parser.add_argument("--confirm-db", help="再次输入目标数据库名")
+    args = parser.parse_args(argv[1:])
+    if args.apply and (not args.file or not DB_NAME or args.confirm_db != DB_NAME):
+        parser.error("覆盖恢复必须显式指定文件，并用 --confirm-db 确认目标库名")
+    if args.file:
+        path = Path(args.file)
         if not path.is_absolute():
-            path = (BACKUP_DIR / path).resolve()
+            path = BACKUP_DIR / path
+        path = path.resolve()
     else:
         path = _latest_backup()
     if not path.is_file():
         raise RuntimeError(f"备份不存在: {path}")
 
-    payload = read_backup_payload(path.name) if path.parent == BACKUP_DIR else _read_external(path)
-
-    # 恢复前先为当前数据做一份快照，防止误操作。
-    snapshot = backup_now()
-    print(f"[restore] 当前库快照: {snapshot['name']}")
-    print(f"[restore] 恢复来源: {path.name}")
+    # CLI 显式传入的离线副本可能已改名。自动选择和网站管理仍只接受系统命名。
+    payload = _read_external(path) if args.file else read_backup_payload(path.name)
 
     meta = MetaData()
     meta.reflect(bind=engine)
@@ -105,9 +106,43 @@ def main(argv: list[str]) -> int:
         if table.name in models and table.name in payload["tables"]
     ]
 
+    if not included_names:
+        raise RuntimeError("未找到可恢复的业务表，请先核对目标库结构")
+    unknown = set(payload["tables"]) - set(included_names)
+    if unknown:
+        raise RuntimeError(f"备份包含目标库未映射的表，已停止: {sorted(unknown)}")
+    print(f"[preflight] 文件 {path.name}，目标库 {DB_NAME}")
+    for name in included_names:
+        rows = payload["tables"][name]
+        table = models[name].__table__
+        keys = set(table.primary_key.columns.keys())
+        if not isinstance(rows, list) or not rows:
+            raise RuntimeError(f"{name} 为空或格式错误，拒绝清表")
+        for row in rows:
+            if not isinstance(row, dict) or not keys.issubset(row) or set(row) - set(table.columns.keys()):
+                raise RuntimeError(f"{name} 行缺少主键或存在未知字段，已停止")
+            for key, val in row.items():
+                _coerce(val, table.columns[key])
+        print(f"  {name}: {len(rows)} 行")
+
     total = 0
     db = SessionLocal()
     try:
+        if db.scalar(text("SELECT DATABASE()")) != DB_NAME:
+            raise RuntimeError("实际数据库与配置不符，已停止")
+        # 即使未主动 DELETE，父表清空也可能级联删除或置空未纳入恢复的子表。
+        for table in meta.sorted_tables:
+            if table.name in included_names:
+                continue
+            refs = [fk for fk in table.foreign_keys if fk.column.table.name in included_names]
+            if refs and db.scalar(select(1).select_from(table).limit(1)):
+                raise RuntimeError(f"{table.name} 依赖待覆盖的表且已有数据，拒绝部分恢复")
+        if not args.apply:
+            print("[preflight] 只读预检通过，未写入。仍需在隔离库演练并单独核验附件。")
+            return 0
+        # 生成快照时禁止轮转，避免待恢复的历史备份被挤出保留列表。
+        snapshot = backup_now(rotate=False)
+        print(f"[restore] 当前库快照: {snapshot['name']}")
         # 子表先清空；只处理备份中存在的表，避免清掉新版本新增表。
         for name in reversed(included_names):
             db.query(models[name]).delete(synchronize_session=False)
@@ -122,7 +157,15 @@ def main(argv: list[str]) -> int:
                 {col: _coerce(row.get(col), columns[col]) for col in columns if col in row}
                 for row in rows
             ]
-            db.bulk_insert_mappings(model, mappings)
+            # 自关联代理层级中，上级 ID 可能晚于下级。先恢复账号再挂接层级。
+            parents = []
+            if name == "sys_user":
+                for row in mappings:
+                    if row.get("parent_id") is not None:
+                        parents.append({"id": row["id"], "parent_id": row.pop("parent_id")})
+            db.bulk_insert_mappings(model, mappings, render_nulls=True)
+            if parents:
+                db.bulk_update_mappings(model, parents)
             total += len(mappings)
         db.commit()
     except Exception:
