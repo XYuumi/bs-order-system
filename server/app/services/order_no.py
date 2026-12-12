@@ -88,13 +88,15 @@ def custom_order_no(db: Session, no: str) -> tuple[str, int, date]:
             return no, seq, parsed_date
 
     today = date.today()
-    highest = (
+    # 从已有高位段的最小序号继续向下分配。取最大值会让第 3 笔起重复使用 32766。
+    lowest = (
         db.query(Order.seq)
         .filter(Order.order_date == today, Order.seq >= CUSTOM_SEQ_HIGH_MIN)
-        .order_by(Order.seq.desc())
+        .order_by(Order.seq.asc())
+        .with_for_update()
         .first()
     )
-    seq = (highest[0] - 1) if highest else CUSTOM_SEQ_HIGH_MAX
+    seq = (lowest[0] - 1) if lowest else CUSTOM_SEQ_HIGH_MAX
     if seq < CUSTOM_SEQ_HIGH_MIN:
         raise ValueError("今日自定义编号数量已达上限，请明天再导入或改用自动编号")
     return no, seq, today

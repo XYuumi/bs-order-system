@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, selectinload
 
-from ..constants import CLOSED_STATUSES
+from ..constants import CLOSED_STATUSES, DONE_STATUSES
 from ..database import get_db
 from ..deps import get_current_user, require_admin, require_staff
 from ..models import Order, Quality, User
@@ -68,9 +68,10 @@ def overview(user: User = Depends(get_current_user), db: Session = Depends(get_d
                 if not is_agent:
                     monthly_gross[ckey] = monthly_gross.get(ckey, 0.0) + float(o.owner_price) - float(o.agent_price)
 
-        if o.accepted_at and o.completed_at:
+        # 取消单保留历史时间戳用于审计，但不能再计入完成量及交付表现。
+        if o.status in DONE_STATUSES and o.accepted_at and o.completed_at:
             cycle_days.append(max((o.completed_at - o.accepted_at).total_seconds() / 86400.0, 0.0))
-        if o.completed_at and o.deadline:
+        if o.status in DONE_STATUSES and o.completed_at and o.deadline:
             on_time_total += 1
             if o.completed_at.date() <= o.deadline:
                 on_time_hit += 1
@@ -159,7 +160,9 @@ def overview(user: User = Depends(get_current_user), db: Session = Depends(get_d
         hi = now + timedelta(seconds=1) if offset == 0 else now - timedelta(days=days_back * offset)
         total = 0
         for o in orders:
-            stamp = o.completed_at or (o.closed_at if o.status in CLOSED_STATUSES else None)
+            if o.status not in DONE_STATUSES:
+                continue
+            stamp = o.completed_at or o.closed_at
             if stamp is not None and lo <= stamp < hi:
                 total += 1
         return total
@@ -199,14 +202,15 @@ def overview(user: User = Depends(get_current_user), db: Session = Depends(get_d
         created_n = sum(1 for o in orders if o.created_at and o.created_at.date() == day)
         done_n = sum(
             1 for o in orders
-            if o.completed_at and o.completed_at.date() == day
+            if o.status in DONE_STATUSES and (o.completed_at or o.closed_at)
+            and (o.completed_at or o.closed_at).date() == day
         )
         activity_daily.append({"date": day.strftime("%m-%d"), "orders": created_n, "completed": done_n})
 
     # ---- 运营健康度雷达（0-100） ----
-    total_n = max(len(orders), 1)
-    done_rate = (status_counts.get("completed", 0) + status_counts.get("closed", 0)) / total_n * 100
-    close_rate = status_counts.get("closed", 0) / total_n * 100
+    total_n = max(len(orders) - status_counts["cancelled"], 1)
+    done_rate = sum(status_counts[s] for s in DONE_STATUSES) / total_n * 100
+    close_rate = closed_count / total_n * 100
     on_time_rate_v = (on_time_hit / on_time_total * 100) if on_time_total else 0
     avg_cycle = sum(cycle_days) / len(cycle_days) if cycle_days else 30.0
     speed_score = max(0.0, min(100.0, (30.0 - min(avg_cycle, 30.0)) / 30.0 * 100))
@@ -418,15 +422,14 @@ def _month_range(month: str):
         return None, None
 
 
-def _closed_in_month(db: Session, start, end, agent_ids: list | None):
+def _closed_in_month(db: Session, start, end, agent_ids: list[int]):
     q = db.query(Order).options(selectinload(Order.quality)).filter(
         Order.is_deleted == False,  # noqa: E712
         Order.status.in_(CLOSED_STATUSES),
+        Order.agent_user_id.in_(agent_ids),
         Order.closed_at >= start,
         Order.closed_at < end,
     )
-    if agent_ids:
-        q = q.filter(Order.agent_user_id.in_(agent_ids))
     return q.all()
 
 
@@ -435,7 +438,7 @@ def _dec(value) -> Decimal:
 
 
 def _commission(db: Session, agents: list[User], orders: list[Order]) -> dict[int, dict]:
-    """按代理计算 当月已结单代理价 / 收到下级抽成 / 付给上级抽成 / 净得。
+    """按代理计算 当月已结单成交价 / 收到下级抽成 / 付给上级抽成 / 净得。
 
     金额全程 Decimal，避免 float 累加误差。上级无论是否在传入的 agents 里
     （例如上级是管理员、已停用或不在当前对账范围）都会计入“已付出”，
@@ -484,7 +487,7 @@ def settlement(
     if user.role == "agent":
         agent_id = user.id
 
-    if agent_id:
+    if agent_id is not None:
         target = db.get(User, agent_id)
         if not target or target.role != "agent":
             raise HTTPException(status_code=404, detail="代理不存在")
@@ -513,12 +516,15 @@ def settlement(
             } for o in sorted(orders, key=lambda x: x.closed_at or datetime.min) if o.agent_user_id == target.id],
         }
 
-    orders = _closed_in_month(db, start, end, None)
-    # 总览包含已停用代理的历史订单，否则 orders 计数与代理行合计会对不上。
+    # 数量和金额均按表中代理汇总，含已停用代理的历史单，不含平台自接单。
     agents = db.query(User).filter(User.role == "agent").all()
+    orders = _closed_in_month(db, start, end, [a.id for a in agents])
     comm = _commission(db, agents, orders)
 
-    # 管理员/协助者总览模式：按代理汇总
+    # 辅助结算的非代理上级不在表内，其留存不计作代理收入。
+    def total(field: str) -> float:
+        return float(sum(_dec(comm[a.id][field]) for a in agents))
+
     return {
         "month": month,
         "agents": [{
@@ -527,10 +533,10 @@ def settlement(
             **comm.get(a.id, {"own_total": 0, "received": 0, "paid": 0, "net": 0}),
         } for a in agents],
         "totals": {
-            "own_total": round(sum(c["own_total"] for c in comm.values()), 2),
-            "received": round(sum(c["received"] for c in comm.values()), 2),
-            "paid": round(sum(c["paid"] for c in comm.values()), 2),
-            "net": round(sum(c["net"] for c in comm.values()), 2),
+            "own_total": total("own_total"),
+            "received": total("received"),
+            "paid": total("paid"),
+            "net": total("net"),
             "count": len(orders),
         },
     }
@@ -558,19 +564,19 @@ def settlement_export(
     w = csv.writer(buf)
     if "items" in data:  # 单代理明细
         a = data["agent"]
-        w.writerow(["单号", "题目", "品质", "代理价", "结单时间"])
+        w.writerow(["单号", "题目", "品质", "成交价", "结单时间"])
         for it in data["items"]:
             w.writerow([_cell(it["id"]), _cell(it["title"]), _cell(it["quality"]["name"] if it["quality"] else ""),
                         it["agent_price"], str(it["closed_at"])[:19]])
         s = data["summary"]
         w.writerow([])
-        w.writerow(["汇总", f"{a['display_name']}（{a['username']}）"])
-        w.writerow(["已结单代理价合计", s["own_total"]])
+        w.writerow(["汇总", _cell(f"{a['display_name']}（{a['username']}）")])
+        w.writerow(["已结单成交价合计", s["own_total"]])
         w.writerow(["收到下级抽成", s["received"]])
         w.writerow(["付给上级抽成", s["paid"]])
         w.writerow(["净得", s["net"]])
     else:  # 总览
-        w.writerow(["代理", "上级抽成%", "已结单代理价", "收到下级抽成", "付给上级抽成", "净得"])
+        w.writerow(["代理", "上级抽成%", "已结单成交价", "收到下级抽成", "付给上级抽成", "净得"])
         for a in data["agents"]:
             w.writerow([_cell(a["display_name"]), a["commission_rate"], a["own_total"], a["received"], a["paid"], a["net"]])
         t = data["totals"]
@@ -598,7 +604,7 @@ def writer_perf(
     from ..services.order_svc import order_query as _oq
 
     staff = db.query(User).filter(User.role == "staff", User.is_active == True).all()  # noqa: E712
-    q = _oq(db).filter(Order.assignee_user_id != None)  # noqa: E712
+    q = _oq(db).filter(Order.assignee_user_id.isnot(None), Order.status != "cancelled")
     if month:
         start, end = _month_range(month)
         if not start:
@@ -612,15 +618,18 @@ def writer_perf(
         by_assignee.setdefault(o.assignee_user_id, []).append(o)
 
     rows = []
+    all_days = []
     for s in staff:
         os_ = by_assignee.get(s.id, [])
         total = len(os_)
-        done = [o for o in os_ if o.status in ("completed", "closed", "after_sale")]
-        on_time = [o for o in done if o.deadline and o.completed_at and o.completed_at.date() <= o.deadline]
+        done = [o for o in os_ if o.status in DONE_STATUSES]
+        dated = [o for o in done if o.deadline and o.completed_at]
+        on_time = [o for o in dated if o.completed_at.date() <= o.deadline]
         # 交付周期统一为 接单→完成；未记录接单时间的单不参与平均，避免用
         # created_at 顶替导致周期被低估（与 overview 口径一致）
-        days = [(o.completed_at - o.accepted_at).days
+        days = [max((o.completed_at - o.accepted_at).total_seconds() / 86400, 0.0)
                 for o in done if o.completed_at and o.accepted_at]
+        all_days.extend(days)
         after_sale = [o for o in os_ if o.status == "after_sale"]
         income = sum(float(o.agent_price) for o in os_ if o.status in CLOSED_STATUSES)
         rows.append({
@@ -632,18 +641,17 @@ def writer_perf(
             "done": len(done),
             "closed": sum(1 for o in os_ if o.status in CLOSED_STATUSES),
             "on_time": len(on_time),
-            "on_time_rate": round(len(on_time) / len(done) * 100, 1) if done else None,
+            "on_time_rate": round(len(on_time) / len(dated) * 100, 1) if dated else None,
             "avg_days": round(sum(days) / len(days), 1) if days else None,
             "after_sale": len(after_sale),
             "after_sale_rate": round(len(after_sale) / total * 100, 1) if total else None,
             "income": round(income, 2),
         })
     rows.sort(key=lambda r: r["total"], reverse=True)
-    with_days = [r["avg_days"] for r in rows if r["avg_days"] is not None]
     totals = {
         "total": sum(r["total"] for r in rows),
         "done": sum(r["done"] for r in rows),
-        "avg_days": round(sum(with_days) / len(with_days), 1) if with_days else None,
+        "avg_days": round(sum(all_days) / len(all_days), 1) if all_days else None,
         "income": round(sum(r["income"] for r in rows), 2),
         "staff_count": len(rows),
     }

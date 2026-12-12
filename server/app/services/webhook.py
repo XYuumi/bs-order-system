@@ -19,7 +19,7 @@ def _enabled(db: Session) -> str | None:
     return url if url else None
 
 
-def notify_order_created(order_id: str, title: str, agent_name: str | None, price: float) -> None:
+def notify_order_created(order_id: str, title: str, agent_name: str | None) -> None:
     """在后台任务中调用（独立会话由调用方保证已提交）。"""
     from ..database import SessionLocal
     db = SessionLocal()
@@ -32,7 +32,8 @@ def notify_order_created(order_id: str, title: str, agent_name: str | None, pric
         except ValueError:
             return
         agent_part = f"（代理：{agent_name}）" if agent_name else ""
-        text = f"【毕设接单】新订单 {order_id}\n题目：{title}{agent_part}\n代理价：¥{price}"
+        # 群聊没有站内角色隔离，两个建单入口也使用不同的价格口径。
+        text = f"【毕设接单】新订单 {order_id}\n题目：{title}{agent_part}"
         _post(url, text)
     except Exception:
         pass  # 通知失败不影响业务

@@ -7,8 +7,8 @@ import sys
 
 from sqlalchemy import create_engine, text
 
-from .config import DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER, ADMIN_INITIAL_PASSWORD
-from .database import SessionLocal, engine
+from .config import DB_NAME, ADMIN_INITIAL_PASSWORD
+from .database import SessionLocal, engine, mysql_url
 from .models import Base, Quality, Setting, User
 from .security import gen_api_key, hash_password
 from .services.settings_svc import DEFAULT_SETTINGS
@@ -24,11 +24,11 @@ QUALITIES = [
 
 
 def create_database() -> None:
-    server_url = f"mysql+pymysql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/?charset=utf8mb4"
-    server_engine = create_engine(server_url)
+    server_engine = create_engine(mysql_url(None))
+    identifier = server_engine.dialect.identifier_preparer.quote_identifier(DB_NAME)
     with server_engine.connect() as conn:
         conn.execute(text(
-            f"CREATE DATABASE IF NOT EXISTS `{DB_NAME}` "
+            f"CREATE DATABASE IF NOT EXISTS {identifier} "
             "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
         ))
         conn.commit()

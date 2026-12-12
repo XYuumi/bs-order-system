@@ -35,7 +35,8 @@
                 <span class="rp-medal" :class="`no${a.rank}`"><Icon icon="ri:medal-fill" /></span>
               </div>
               <div class="rp-name" :title="a.name">{{ a.name }}</div>
-              <div class="rp-stars" role="img" :aria-label="`${a.stars} 星`">
+              <div v-if="a.on_time_rate == null" class="rp-stars">暂无评分</div>
+              <div v-else class="rp-stars" role="img" :aria-label="`${a.stars} 星`">
                 <Icon v-for="s in a.stars" :key="`s${s}`" icon="ri:star-fill" />
                 <Icon v-for="s in (5 - a.stars)" :key="`o${s}`" icon="ri:star-line" />
               </div>
@@ -87,7 +88,8 @@
               />
             </div>
             <span class="rl-count"><CountTo :target="Number(a.month_count)" :duration="1000" /><small> 单/月</small></span>
-            <span class="rl-stars" aria-hidden="true">
+            <span v-if="a.on_time_rate == null" class="rl-stars">暂无评分</span>
+            <span v-else class="rl-stars" role="img" :aria-label="`${a.stars} 星`">
               <Icon v-for="s in a.stars" :key="`s${s}`" icon="ri:star-fill" />
               <Icon v-for="s in (5 - a.stars)" :key="`o${s}`" icon="ri:star-line" />
             </span>
@@ -172,7 +174,7 @@ const teamStats = computed(() => [
     icon: 'ri:calendar-check-line', color: 'var(--brand)', bg: 'var(--brand-weak)',
   },
   {
-    label: '累计交付', value: data.value?.team?.total ?? 0,
+    label: '平台总单量', value: data.value?.team?.total ?? 0,
     icon: 'ri:checkbox-circle-line', color: 'var(--success)', bg: 'var(--success-weak)',
   },
   {

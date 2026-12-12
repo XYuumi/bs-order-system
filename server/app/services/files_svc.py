@@ -1,7 +1,7 @@
 """文件落盘与鉴权下载（Web 与代理 API 共用），支持 Range 断点/拖动播放。
 
 路径安全策略：
-- 存储相对路径只由三段白名单成分组成：订单号(YYMMDD-NNN) / 分类(小写字母) / 32位hex UUID；
+- 存储相对路径只由三段白名单成分组成：订单号（含自定义编号） / 分类(小写字母) / 32位hex UUID；
 - 写盘通过 tempfile 句柄完成，最终文件名不含任何用户输入（扩展名只存数据库）；
 - 任何落盘/读取路径都经 _guard_path：resolve 后禁止 ".." 且必须位于 UPLOAD_DIR 内；
 - 重命名使用 os.replace 原子操作，避免半写文件被访问。
@@ -26,33 +26,33 @@ from ..config import ALLOWED_EXTS, MAX_UPLOAD_MB, UPLOAD_DIR
 from ..database import SessionLocal
 from ..models import ChunkUpload, Order, OrderFile, User
 from ..services.oplog import log_op
+from ..services.order_no import CUSTOM_NO_RE
 from ..services.order_svc import can_download
 
 CHUNK_SIZE = 1024 * 1024
 # 一单一份的交付物：再次上传即替换同分类旧文件（doc/other 仍可多份并存，paper 只追加留档）
 SINGLE_SLOT_CATEGORIES = ("video", "package")
-ORDER_ID_RE = re.compile(r"^(?:demo)?\d{6}-\d{3,}$")
 CATEGORY_RE = re.compile(r"^[a-z]{2,10}$")
 UUID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _guard_path(candidate: Path) -> Path:
-    """规范化并校验路径：禁止 ..，必须限制在 UPLOAD_DIR 允许目录内。"""
-    text = str(candidate)
-    full = str(candidate.resolve())
-    root = str(UPLOAD_DIR.resolve())
-    if ".." in text or ".." in full:
-        raise HTTPException(status_code=400, detail="非法的存储路径(含..)")
-    if not full.startswith(root + os.sep):
+    """读、写及删除均不能沿链接访问另一订单的文件。"""
+    root = UPLOAD_DIR.resolve()
+    full = candidate.resolve()
+    if full != candidate.absolute() or full == root or not full.is_relative_to(root):
         raise HTTPException(status_code=400, detail="非法的存储路径(越界)")
-    return Path(full)
+    return full
 
 
 def _checked_parts(order_id: str, category: str) -> tuple[str, str]:
-    if not ORDER_ID_RE.match(order_id or ""):
+    if not CUSTOM_NO_RE.fullmatch(order_id or ""):
         raise HTTPException(status_code=400, detail="非法的订单号")
-    if not CATEGORY_RE.match(category or ""):
+    if not CATEGORY_RE.fullmatch(category or ""):
         raise HTTPException(status_code=400, detail="非法的附件分类")
+    # 有效的自定义编号也可能恰好是 Windows 设备名。仅改磁盘目录名，订单号仍原样保留。
+    if os.name == "nt" and re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", order_id, re.I):
+        order_id = "_" + order_id
     return order_id, category
 
 
@@ -110,7 +110,7 @@ def save_upload(db: Session, *, order: Order, category: str, original_name: str,
     """流式写盘；超限/扩展名不合法时抛 HTTPException 并清理残留文件。
 
     返回 (新文件记录, 被替换的旧文件记录)。演示视频/程序包一单一份：新文件落盘后把
-    同分类旧文件软删除，旧文件随即从附件列表、客户交付链接中移除（磁盘文件保留）。
+    同分类旧文件软删除；调用方在提交后再清理旧文件。
     """
     oid, cat = _checked_parts(order.id, category)
     original_name = Path(original_name or "file").name[:255]
@@ -151,12 +151,11 @@ def save_upload(db: Session, *, order: Order, category: str, original_name: str,
             raise HTTPException(status_code=400, detail="空文件")
         # 原子落位到最终 UUID 文件名
         os.replace(str(tmp_path), str(abs_final))
-    except HTTPException:
-        tmp_path.unlink(missing_ok=True)
-        raise
     except OSError as exc:
+        logging.getLogger("uvicorn.error").exception("上传文件写盘失败")
+        raise HTTPException(status_code=500, detail="保存文件失败，请稍后重试") from exc
+    finally:
         tmp_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=f"保存文件失败: {exc}") from exc
 
     if category == "video":
         _make_video_thumb(oid, stored_uuid, abs_final)
@@ -219,16 +218,16 @@ def remove_stored_files(db: Session, records: list[OrderFile]) -> int:
     return removed
 
 
-_RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+_RANGE_RE = re.compile(r"bytes=([0-9]*)-([0-9]*)")
 
 
 def _resolve_path(file: OrderFile) -> Path:
     parts = (file.stored_name or "").split("/")
     if (
         len(parts) != 3
-        or not ORDER_ID_RE.match(parts[0])
-        or not CATEGORY_RE.match(parts[1])
-        or not UUID_RE.match(parts[2])
+        or not CUSTOM_NO_RE.fullmatch(parts[0])
+        or not CATEGORY_RE.fullmatch(parts[1])
+        or not UUID_RE.fullmatch(parts[2])
         or ".." in file.stored_name
     ):
         raise HTTPException(status_code=404, detail="文件不存在")
@@ -281,6 +280,8 @@ def file_stream(file: OrderFile, request: Request, *, force_attachment: bool = F
     match = _RANGE_RE.fullmatch(range_header.strip()) if range_header else None
     if match:
         start_s, end_s = match.group(1), match.group(2)
+        if not (start_s or end_s) or max(len(start_s), len(end_s)) > 20:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
         if not start_s and end_s:
             # 后缀范围 bytes=-N：取最后 N 字节
             n = int(end_s)
@@ -327,10 +328,20 @@ def file_stream(file: OrderFile, request: Request, *, force_attachment: bool = F
 def thumb_path_for(file: OrderFile) -> Path | None:
     """视频缩略图路径（统一走 _guard_path，避免手工拼路径绕过边界检查）。"""
     parts = (file.stored_name or "").split("/")
-    if len(parts) != 3 or not ORDER_ID_RE.match(parts[0]) or not UUID_RE.match(parts[2]):
+    if len(parts) != 3 or not CUSTOM_NO_RE.fullmatch(parts[0]) or not UUID_RE.fullmatch(parts[2]):
         return None
     candidate = _guard_path(UPLOAD_DIR.joinpath(parts[0], "thumb", parts[2] + ".jpg"))
     return candidate if candidate.exists() and candidate.is_file() else None
+
+
+def chunk_root(upload_id: str) -> Path:
+    """分片写入、合并和过期清理均只可访问 .chunks 下的实际会话目录。"""
+    if not UUID_RE.fullmatch(upload_id or ""):
+        raise HTTPException(status_code=400, detail="非法的上传会话")
+    root = UPLOAD_DIR.resolve() / ".chunks" / upload_id
+    if root.resolve() != root:
+        raise HTTPException(status_code=400, detail="非法的上传会话路径")
+    return root
 
 
 def cleanup_expired_chunks() -> int:
@@ -338,16 +349,22 @@ def cleanup_expired_chunks() -> int:
     db = SessionLocal()
     removed = 0
     try:
-        rows = db.query(ChunkUpload).filter(ChunkUpload.expires_at < datetime.now()).all()
+        rows = db.query(ChunkUpload).filter(ChunkUpload.expires_at < datetime.now()).with_for_update().all()
         for row in rows:
-            root = (UPLOAD_DIR / ".chunks" / row.id).resolve()
-            if str(root).startswith(str(UPLOAD_DIR.resolve()) + os.sep):
-                shutil.rmtree(root, ignore_errors=True)
+            try:
+                root = chunk_root(row.id)
+                if root.exists():
+                    shutil.rmtree(root)
+            except (HTTPException, OSError) as exc:
+                logging.getLogger("uvicorn.error").warning("清理过期分片失败 %s: %s", row.id, exc)
+                continue  # 保留会话，供下次清理重试
             db.delete(row)
             removed += 1
         db.commit()
     except Exception:  # noqa: BLE001
         db.rollback()
+        logging.getLogger("uvicorn.error").exception("清理过期分片事务失败")
+        return 0
     finally:
         db.close()
     return removed

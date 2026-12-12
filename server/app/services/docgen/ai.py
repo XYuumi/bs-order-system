@@ -143,8 +143,11 @@ def deepseek_chat(db: Session, system: str, user_content: str, *, max_tokens: in
     try:
         body = resp.json()
         log_ai_usage(db, scene, cfg["model"], body, cost_ms, order_id=order_id, user_id=user_id)
-        return body["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, ValueError) as exc:
+        content = body["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise AIGenerationError("DeepSeek 未返回有效文本")
+        return content
+    except (KeyError, IndexError, ValueError, TypeError) as exc:
         raise AIGenerationError("DeepSeek 响应解析失败") from exc
 
 
@@ -186,8 +189,11 @@ def deepseek_raw(db: Session, messages: list[dict], *, tools: list[dict] | None 
     try:
         body = resp.json()
         log_ai_usage(db, scene, cfg["model"], body, cost_ms, user_id=user_id)
-        return body["choices"][0]["message"]
-    except (KeyError, IndexError, ValueError) as exc:
+        message = body["choices"][0]["message"]
+        if not isinstance(message, dict):
+            raise AIGenerationError("DeepSeek 未返回有效消息")
+        return message
+    except (KeyError, IndexError, ValueError, TypeError) as exc:
         raise AIGenerationError("DeepSeek 响应解析失败") from exc
 
 
@@ -214,7 +220,9 @@ def _loads_repair(text: str):
     覆盖：markdown 代码栅栏、max_tokens 截断（字符串/括号未闭合）、
     字符串内裸换行/制表符、尾逗号。返回 (obj|None, 策略名)。
     """
-    s = (text or "").strip()
+    if not isinstance(text, str):
+        raise AIGenerationError("DeepSeek 未返回有效文本")
+    s = text.strip()
     if s.startswith("```"):
         s = s.split("\n", 1)[1] if "\n" in s else s
         s = s.rsplit("```", 1)[0].strip()
@@ -290,8 +298,6 @@ def generate_by_ai(db: Session, title: str, tech_stack: str | None, *, order_id:
     blocks = ""
     src = (source_text or "").strip()
     if src:
-        if len(src) > 8000:
-            src = src[:8000] + "\n……（原文过长，此处截断）"
         blocks += (
             "\n\n客户原始需求文档内容（需求书必须完整覆盖其中的功能、角色与数据要求，"
             "客户没提到但毕设必需的基础能力（登录、权限、日志等）可自行补齐）：\n" + src
@@ -357,9 +363,11 @@ def generate_by_ai(db: Session, title: str, tech_stack: str | None, *, order_id:
                 f"疑似超出 max_tokens 截断）")
     except AIGenerationError:
         raise
-    except (KeyError, IndexError, json.JSONDecodeError) as exc:
+    except (KeyError, IndexError, ValueError, TypeError) as exc:
         raise AIGenerationError(f"DeepSeek 响应解析失败: {exc}") from exc
 
+    if not isinstance(raw, dict) or not isinstance(raw.get("chapters"), dict) or not raw["chapters"]:
+        raise AIGenerationError("AI 生成结果缺少有效的需求书章节")
     # 归一化：缺失章节模板兜底，保证结构完整（截断修复产生的缺章在此补齐）
     return normalize_doc(raw, title, tech_stack)
 
@@ -396,6 +404,8 @@ def revise_by_ai(db: Session, document: dict, instruction: str, title: str, tech
         raise AIGenerationError("未配置 DeepSeek API Key（可在系统设置页填写）")
 
     base = normalize_doc(document, title, tech_stack)
+    if base.get("mode") == "raw":
+        raise AIGenerationError("原文模式没有可修订的章节，请先整理为九章结构")
     url = cfg["base_url"] + "/chat/completions"
     try:
         assert_safe_url(url)
@@ -435,7 +445,7 @@ def revise_by_ai(db: Session, document: dict, instruction: str, title: str, tech
         log_ai_usage(db, "docrevise", cfg["model"], data, cost_ms, order_id=order_id, user_id=user_id)
         content = data["choices"][0]["message"]["content"]
         raw, _strategy = _loads_repair(content)
-    except (KeyError, IndexError, ValueError) as exc:
+    except (KeyError, IndexError, ValueError, TypeError) as exc:
         raise AIGenerationError("DeepSeek 响应解析失败") from exc
     if not isinstance(raw, dict) or not isinstance(raw.get("chapters"), dict):
         raise AIGenerationError("AI 修订结果结构异常，已放弃应用（原文档未受影响）")
@@ -444,9 +454,12 @@ def revise_by_ai(db: Session, document: dict, instruction: str, title: str, tech
     # 归一化后若某章被模板兜底替换而原文档并非模板内容，也回退为原文档该章。
     raw_chapters = raw["chapters"]
     merged = {"title": raw.get("title") or base.get("title"), "chapters": {}}
+    if "mode" in base:
+        merged["mode"] = base["mode"]
     for key in CHAPTER_ORDER:
         src = raw_chapters.get(key)
-        merged["chapters"][key] = src if isinstance(src, dict) and src else base["chapters"][key]
+        original = base["chapters"][key]
+        merged["chapters"][key] = {**original, **src} if isinstance(src, dict) else original
     result = normalize_doc(merged, title, tech_stack)
     fallback = build_template_doc(title, tech_stack)
     for key in CHAPTER_ORDER:

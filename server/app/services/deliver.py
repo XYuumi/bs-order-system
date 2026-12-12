@@ -14,11 +14,10 @@ import re
 import time
 
 from ..config import JWT_SECRET
+from .order_no import CUSTOM_NO_RE
 
 # 交付页可见可下载的分类：只放给客户的东西，不含内部文档
 DELIVER_CATEGORIES = ("package", "video")
-
-_ORDER_ID_RE = re.compile(r"^(?:demo)?\d{6}-\d{3,}$")
 
 
 def _sig(order_id: str, issued: str, version: int) -> str:
@@ -37,7 +36,7 @@ def token_order_id(token: str) -> str | None:
     if len(parts) not in (3, 4):
         return None
     oid = parts[0]
-    return oid if _ORDER_ID_RE.match(oid or "") else None
+    return oid if CUSTOM_NO_RE.fullmatch(oid or "") else None
 
 
 def parse_token(token: str, expire_days: int = 0, version: int = 0) -> str | None:
@@ -49,17 +48,17 @@ def parse_token(token: str, expire_days: int = 0, version: int = 0) -> str | Non
         expected = hmac.new(JWT_SECRET.encode(), f"deliver:{oid}:{issued}".encode(), hashlib.sha256).hexdigest()[:16]
     elif len(parts) == 4:
         oid, issued, ver_s, sig = parts
-        if not ver_s.isdigit():
+        if not re.fullmatch(r"[0-9]{1,10}", ver_s):
             return None
         ver = int(ver_s)
         expected = _sig(oid, issued, ver)
     else:
         return None
-    if not _ORDER_ID_RE.match(oid or "") or not issued.isdigit():
+    if not CUSTOM_NO_RE.fullmatch(oid or "") or not re.fullmatch(r"[0-9]{1,12}", issued):
         return None
     if ver != int(version or 0):
         return None
-    if not hmac.compare_digest(expected, sig):
+    if not re.fullmatch(r"[a-f0-9]{16}", sig) or not hmac.compare_digest(expected, sig):
         return None
     if expire_days > 0 and time.time() - int(issued) > expire_days * 86400:
         return None

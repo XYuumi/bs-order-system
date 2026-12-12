@@ -5,18 +5,18 @@
     icon="ri:database-2-line"
   >
     <template #actions>
-      <el-button type="primary" :loading="backingUp" @click="runBackup">
-        <Icon icon="ri:database-2-line" class="btn-ic" />立即备份
+      <el-button type="primary" :loading="backingUp" :disabled="loading" @click="runBackup">
+        <Icon icon="ri:database-2-line" class="btn-ic" />备份数据库
       </el-button>
     </template>
 
     <div class="settings-stack">
       <div class="backup-note">
         <Icon icon="ri:shield-check-line" class="note-ic" />
-        <span>
-          JSON 逻辑备份加密存储到 server/backups/，自动保留最近 14 份；恢复用 scripts/restore_backup.py。
-          定时备份可在 Windows 任务计划中每日执行 backup.py。
-        </span>
+        <div>
+          <strong>数据库备份不含上传文件</strong>
+          <p>请另行备份交付包、视频和文档，并妥善保存解密密钥。系统自动保留最近 14 份数据库备份。</p>
+        </div>
       </div>
 
       <div class="backup-list-wrap">
@@ -27,6 +27,10 @@
           </div>
         </div>
 
+        <EmptyState v-else-if="loadFailed" icon="ri:error-warning-line" title="未能读取备份列表"
+          description="请检查连接后重试，当前无法判断备份状态。">
+          <el-button @click="loadBackups">重新加载</el-button>
+        </EmptyState>
         <div v-else-if="backups.length" class="backup-list">
           <div v-for="(b, i) in backups" :key="b.name" class="backup-item">
             <div class="bi-main">
@@ -55,11 +59,9 @@
         <EmptyState
           v-else
           icon="ri:database-2-line"
-          title="暂无备份"
-          description="点击右上角「立即备份」创建第一份加密备份"
-        >
-          <el-button type="primary" :loading="backingUp" @click="runBackup">立即备份</el-button>
-        </EmptyState>
+          title="暂无数据库备份"
+          description="点击「备份数据库」创建第一份加密备份"
+        />
       </div>
     </div>
   </SettingsShell>
@@ -75,16 +77,18 @@ import EmptyState from '../../components/ui/EmptyState.vue'
 import { sensitiveConfirm, withConfirm } from '../../utils/sensitive'
 
 const loading = ref(false)
+const loadFailed = ref(false)
 const backingUp = ref(false)
 const downloading = ref('')
 const deleting = ref('')
 const backups = ref([])
 
 const headerDesc = computed(() => {
+  if (loadFailed.value) return '备份状态未知'
   const latest = backups.value[0]?.created_at
   return latest
     ? `最新备份：${latest} · 共 ${backups.value.length} 份`
-    : 'JSON 逻辑备份，加密存储，自动保留最近 14 份'
+    : '创建、下载和管理加密备份'
 })
 
 onMounted(loadBackups)
@@ -94,19 +98,25 @@ async function loadBackups() {
   try {
     const data = await http.get('/admin/backups')
     backups.value = data.items || []
+    loadFailed.value = false
   } catch {
-    /* 拦截器已提示 */
+    loadFailed.value = true
   } finally {
     loading.value = false
   }
 }
 
 async function runBackup() {
+  if (backingUp.value) return
   backingUp.value = true
   try {
     // 数据量大时备份要跑几十秒，单独放宽超时
     const info = await http.post('/admin/backup', null, { timeout: 0 })
-    ElMessage.success(`备份完成：${info.name}（${info.rows} 行数据${info.encrypted ? '，已加密' : ''}）`)
+    if (info.sync_error || info.notify_error) {
+      ElMessage.warning(info.sync_error ? '本机备份成功，外部同步失败，请检查同步目录' : '本机备份成功，通知未送达，请检查集成设置')
+    } else {
+      ElMessage.success(`已备份 ${info.rows} 行数据${info.synced_to ? '，外部同步成功' : ''}`)
+    }
     await loadBackups()
   } finally {
     backingUp.value = false
@@ -196,7 +206,9 @@ async function removeBackup(b) {
   color: var(--text-3);
   line-height: 1.65;
 }
-.note-ic { color: var(--info); font-size: 15px; flex-shrink: 0; margin-top: 2px; }
+.backup-note strong { color: var(--text); font-size: 13px; }
+.backup-note p { color: var(--text-2); margin: 3px 0 0; }
+.note-ic { color: var(--info); font-size: 17px; flex-shrink: 0; margin-top: 2px; }
 
 .backup-list-wrap { min-height: 160px; }
 .backup-list { display: flex; flex-direction: column; gap: 10px; }

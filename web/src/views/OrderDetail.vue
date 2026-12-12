@@ -44,7 +44,7 @@
           <el-button v-if="auth.isStaffView" size="small" @click="router.push({ path: '/ai', query: { order: order.id } })">
             <Icon icon="ri:sparkling-2-line" /> AI 参谋
           </el-button>
-          <el-button v-if="auth.isStaffView" size="small" @click="openEdit">
+          <el-button v-if="canEdit" size="small" @click="openEdit">
             <Icon icon="ri:edit-line" /> 编辑信息
           </el-button>
           <el-button v-if="auth.isAdmin" size="small" type="danger" @click="trashOrder">
@@ -75,7 +75,7 @@
         <div class="page-card">
           <div class="info-strip">
             <div v-if="auth.isAdmin" class="strip-item price">
-              <span class="strip-label">真实价（客户）</span>
+              <span class="strip-label">成交价（客户）</span>
               <span class="strip-value">¥{{ Number(order.owner_price || 0).toLocaleString() }}</span>
             </div>
             <!-- 价格口径按角色：管理员看写手价，代理看自己的成交价，写手看写手价 -->
@@ -286,6 +286,8 @@
                       {{ directApply ? '解析上传文档' : (aiReady ? 'AI 智能生成（DeepSeek）' : 'AI 未配置，将使用模板生成') }}
                     </el-button>
                     <el-button :loading="generatingMode === 'template'" :disabled="generating" @click="generate('template')">纯模板生成</el-button>
+                    <el-button :disabled="generating" @click="uploadReplaceRequirement">上传需求书</el-button>
+                    <el-button :disabled="generating" @click="openVersions"><Icon icon="ri:history-line" />历史版本</el-button>
                   </div>
                 </template>
                 <template v-else>
@@ -310,15 +312,15 @@
                     <el-button v-if="auth.isStaffView || auth.isAgent" size="small" @click="openDiff">
                       <Icon icon="ri:arrow-left-right-line" /> 修改对比
                     </el-button>
-                    <el-button v-if="auth.isStaffView || auth.isAgent" size="small" @click="router.push(`/orders/${order.id}/doc`)">
+                    <el-button v-if="auth.isStaffView || auth.isAgent" size="small" :disabled="generating" @click="router.push(`/orders/${order.id}/doc`)">
                       <Icon icon="ri:edit-line" /> 编辑内容
                     </el-button>
                     <el-button v-if="auth.isStaffView || auth.isAgent" size="small" :loading="generatingMode === 'auto'" :disabled="generating" @click="generate('auto')">{{ directApply ? '重新解析原文' : '重新生成' }}</el-button>
                     <el-button size="small" @click="openVersions"><Icon icon="ri:history-line" /> 历史版本</el-button>
-                    <el-button size="small" type="warning" plain @click="uploadReplaceRequirement()">
+                    <el-button size="small" type="warning" plain :disabled="generating" @click="uploadReplaceRequirement()">
                       <Icon icon="ri:upload-2-line" /> 上传替换
                     </el-button>
-                    <el-button v-if="previewDoc" key="delreq" size="small" type="danger" plain @click="deleteRequirement()">
+                    <el-button v-if="previewDoc" key="delreq" size="small" type="danger" plain :disabled="generating" @click="deleteRequirement()">
                       <Icon icon="ri:delete-bin-line" /> 删除
                     </el-button>
                   </div>
@@ -504,34 +506,33 @@
     </div>
 
     <!-- 编辑弹窗 -->
-    <el-dialog v-model="editVisible" title="编辑订单" width="600px">
-      <el-form ref="editFormRef" :model="editForm" :rules="editRules" label-position="top" style="margin-top: 8px">
+    <el-dialog v-model="editVisible" title="编辑订单" width="min(600px, 94vw)" destroy-on-close :close-on-click-modal="false"
+      :close-on-press-escape="!saving" :show-close="!saving">
+      <el-form ref="editFormRef" :disabled="saving" :model="editForm" :rules="editRules" label-position="top" style="margin-top: 8px">
         <el-form-item label="题目" prop="title">
           <el-input v-model="editForm.title" :maxlength="255" />
         </el-form-item>
         <el-form-item label="项目类型（决定是否启用论文进度留档）">
-          <el-select v-model="editForm.project_type" style="width: 100%" placeholder="未设置（不启用论文进度）" clearable>
+          <el-select v-model="editForm.project_type" style="width: 100%" placeholder="未设置（不启用论文进度）">
             <el-option label="⌨️ 纯程序设计（无论文）" value="program" />
             <el-option label="📑 纯论文" value="thesis" />
             <el-option label="📘 论文+设计" value="thesis_program" />
           </el-select>
         </el-form-item>
-        <el-form-item label="品质" prop="quality_code">
-          <el-select v-model="editForm.quality_code" style="width: 100%">
+        <el-form-item v-if="auth.isAdmin" label="品质" prop="quality_code">
+          <el-select v-model="editForm.quality_code" style="width: 100%" @change="onQualityChange">
             <el-option
               v-for="q in qualities" :key="q.code" :value="q.code"
-              :label="auth.isAdmin
-                ? `${q.name}（×${q.multiplier}，真实 ¥${q.owner_price} / 代理 ¥${q.agent_price}）`
-                : `${q.name}（代理 ¥${q.agent_price}）`"
+              :label="`${q.name}（×${q.multiplier}，成交价 ¥${q.owner_price} / 写手价 ¥${q.agent_price}）`"
             />
           </el-select>
         </el-form-item>
-        <div class="edit-row">
-          <el-form-item v-if="auth.isAdmin" label="真实价（改品质后自动重算，可手动覆盖）" prop="owner_price">
-            <el-input-number v-model="editForm.owner_price" :min="0" :precision="2" style="width: 100%" />
+        <div v-if="auth.isAdmin" class="edit-row">
+          <el-form-item label="成交价（改品质后自动重算，可手动覆盖）" prop="owner_price">
+            <el-input-number v-model="editForm.owner_price" :min="0" :max="1000000" :precision="2" style="width: 100%" />
           </el-form-item>
           <el-form-item label="交付期限" prop="deadline">
-            <el-date-picker v-model="editForm.deadline" type="date" value-format="YYYY-MM-DD" style="width: 100%" />
+            <el-date-picker v-model="editForm.deadline" :disabled="order.status === 'cancelled'" type="date" value-format="YYYY-MM-DD" style="width: 100%" />
           </el-form-item>
         </div>
         <el-form-item label="技术栈偏好（可选可自定义）">
@@ -550,7 +551,7 @@
             />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="auth.isStaffView" label="制作负责人">
+        <el-form-item v-if="auth.isAdmin" label="制作负责人">
           <el-select v-model="editForm.assignee_username" placeholder="未指定" style="width: 100%" clearable filterable>
             <el-option
               v-for="s in staffList" :key="s.username" :value="s.username"
@@ -561,21 +562,21 @@
         <el-form-item label="客户信息">
           <el-input v-model="editForm.customer_info" :maxlength="255" />
         </el-form-item>
-        <el-form-item v-if="auth.isStaffView || auth.isAgent" label="需求要点（口头/零散需求总结，AI 生成需求书时逐条体现）">
+        <el-form-item v-if="auth.isStaffView" label="需求要点（口头/零散需求总结，AI 生成需求书时逐条体现）">
           <el-input v-model="editForm.requirement_notes" type="textarea" :rows="3" :maxlength="4000" show-word-limit />
         </el-form-item>
-        <el-form-item v-if="auth.isStaffView || auth.isAgent" label="原始需求文档全文（上传解析的文本，可修正补漏）">
+        <el-form-item v-if="auth.isStaffView" label="原始需求文档全文（上传解析的文本，可修正补漏）">
           <el-input
-            v-model="editForm.source_requirement" type="textarea" :rows="5"
+            v-model="editForm.source_requirement" :disabled="parsingSource" type="textarea" :rows="5"
             :maxlength="20000" show-word-limit
             placeholder="客户需求书的提取文本；选择「解析原文」时将整理成九章需求书（本系统九章 JSON 直接导入）"
           />
           <div class="bs-req-tools">
-            <button class="bs-req-link" type="button" @click="pickSourceFile"> 上传文档替换 </button>
-            <button class="bs-req-link" type="button" @click="editForm.source_requirement = ''"> 清空（保存后移除原始需求） </button>
+            <button class="bs-req-link" type="button" :disabled="parsingSource || saving" @click="pickSourceFile"> {{ parsingSource ? '解析中…' : '上传文档替换' }} </button>
+            <button class="bs-req-link" type="button" :disabled="parsingSource || saving" @click="editForm.source_requirement = ''"> 清空（保存后移除原始需求） </button>
           </div>
         </el-form-item>
-        <el-form-item v-if="(auth.isStaffView || auth.isAgent) && editForm.source_requirement" label="需求书应用方式">
+        <el-form-item v-if="auth.isStaffView && editForm.source_requirement" label="需求书应用方式">
           <el-radio-group v-model="editForm.source_apply_mode">
             <el-radio value="reference">作为参考，由 AI 生成</el-radio>
             <el-radio value="direct">解析原文（整理成九章需求书）</el-radio>
@@ -589,13 +590,13 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="editVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="saveEdit">保存</el-button>
+        <el-button :disabled="saving" @click="editVisible = false">取消</el-button>
+        <el-button type="primary" :loading="saving" :disabled="parsingSource" @click="saveEdit">保存</el-button>
       </template>
     </el-dialog>
 
     <!-- 需求书历史版本 -->
-    <el-drawer v-model="verVisible" title="需求书历史版本" size="480px">
+    <el-drawer v-model="verVisible" title="需求书历史版本" size="min(480px, 94vw)">
       <div v-loading="verLoading">
         <el-empty v-if="!verLoading && !versions.length" description="暂无历史版本（编辑/重新生成前会自动存档）" />
         <div v-for="v in versions" :key="v.id" class="ver-item">
@@ -609,13 +610,13 @@
             </div>
             <div v-if="v.remark" class="text-2 ver-remark">{{ v.remark }}</div>
           </div>
-          <el-button v-if="auth.isStaffView" size="small" type="primary" plain @click="restoreVersion(v)">回滚</el-button>
+          <el-button v-if="canEdit" size="small" type="primary" plain :disabled="generating" @click="restoreVersion(v)">{{ order.has_requirement ? '回滚' : '恢复' }}</el-button>
         </div>
       </div>
     </el-drawer>
 
     <!-- 需求书修改对比抽屉 -->
-    <el-drawer v-model="diffVisible" title="需求书修改对比" size="620px">
+    <el-drawer v-model="diffVisible" title="需求书修改对比" size="min(620px, 94vw)">
       <div class="diff-toolbar">
         <span class="text-2 diff-label">对比基准</span>
         <el-select
@@ -662,7 +663,7 @@
     </el-drawer>
 
     <!-- 客户交付链接 -->
-    <el-dialog v-model="deliverOpen" title="客户交付链接" width="560px">
+    <el-dialog v-model="deliverOpen" title="客户交付链接" width="min(560px, 94vw)">
       <div class="dv-body">
         <div class="dv-link mono">{{ deliverUrl }}</div>
         <div class="text-2 dv-tip">链接免登录可打开：客户能在线播放演示视频、下载程序包；不包含内部文档与其他订单信息。请只发给对应客户。</div>
@@ -679,7 +680,7 @@
     </el-dialog>
 
     <!-- 写手申请撤回状态 -->
-    <el-dialog v-model="revertVisible" title="申请撤回状态" width="460px" destroy-on-close>
+    <el-dialog v-model="revertVisible" title="申请撤回状态" width="min(460px, 94vw)" destroy-on-close>
       <div class="revert-dialog">
         <div class="rd-flow">
           <span class="rd-chip">{{ STATUS_TEXT[order?.status] }}</span>
@@ -701,7 +702,7 @@
     </el-dialog>
 
     <!-- 论文文档上传（任务书/开题报告/初稿/终稿，每次提交自动留档） -->
-    <el-dialog v-model="paperUpVisible" :title="`提交${paperUpLabel}`" width="480px" destroy-on-close>
+    <el-dialog v-model="paperUpVisible" :title="`提交${paperUpLabel}`" width="min(480px, 94vw)" destroy-on-close>
       <div class="pu-body">
         <div v-if="paperUpType === 'final' && !paperFinalReady" class="pu-gate">
           <Icon icon="ri:error-warning-line" />
@@ -743,7 +744,7 @@
     </el-dialog>
 
     <!-- 论文留档记录 -->
-    <el-drawer v-model="paperHisVisible" :title="`${paperHisLabel}留档记录`" size="460px">
+    <el-drawer v-model="paperHisVisible" :title="`${paperHisLabel}留档记录`" size="min(460px, 94vw)">
       <div v-loading="paperHisLoading">
         <el-empty v-if="!paperHisLoading && !paperHisDocs.length" description="暂无留档" />
         <div v-for="d in paperHisDocs" :key="d.id" class="ph-item">
@@ -764,7 +765,7 @@
     </el-drawer>
 
     <!-- 视频预览 -->
-    <el-dialog v-model="videoVisible" :title="videoFile?.original_name" width="880px" destroy-on-close>
+    <el-dialog v-model="videoVisible" :title="videoFile?.original_name" width="min(880px, 94vw)" destroy-on-close>
       <video v-if="videoFile" :src="`/api/files/${videoFile.id}/download`" controls autoplay style="width: 100%; max-height: 70vh; background: #000; border-radius: 8px" />
     </el-dialog>
     </el-watermark>
@@ -803,7 +804,10 @@ const saving = ref(false)
 const qualities = ref([])
 const agents = ref([])
 const staffList = ref([])
+const canEdit = computed(() => auth.isStaffView || auth.isAgent)
 const editVisible = ref(false)
+const parsingSource = ref(false)
+let editBaseline = {}
 const videoVisible = ref(false)
 const videoFile = ref(null)
 const previewDoc = ref(null)
@@ -892,11 +896,15 @@ function paperIndex(d) {
 }
 
 async function loadPaper() {
+  const seq = loadSeq
   if (!paperTabVisible.value || !orderId.value) return
   paperLoading.value = true
   try {
-    paperData.value = await http.get(`/orders/${orderId.value}/paper`)
+    const data = await http.get(`/orders/${orderId.value}/paper`)
+    if (seq !== loadSeq) return
+    paperData.value = data
   } catch {
+    if (seq !== loadSeq) return
     paperData.value = null
   } finally {
     paperLoading.value = false
@@ -926,6 +934,7 @@ function onPaperFileChosen(e) {
 }
 
 async function submitPaperUpload() {
+  const seq = loadSeq
   if (!paperUpFile.value || paperUpSending.value) return
   paperUpSending.value = true
   try {
@@ -934,6 +943,7 @@ async function submitPaperUpload() {
     fd.append('file', paperUpFile.value)
     if (paperUpNote.value.trim()) fd.append('note', paperUpNote.value.trim())
     const data = await http.post(`/orders/${orderId.value}/paper/docs`, fd, { timeout: 120000 })
+    if (seq !== loadSeq) return
     paperData.value = data
     paperUpVisible.value = false
     ElMessage.success(`${paperUpLabel.value}第 ${data.uploaded?.round ?? ''} 版已留档`)
@@ -950,12 +960,14 @@ const paperHisDocs = ref([])
 const paperHisLabel = computed(() => paperDocs.value.find((d) => d.doc_type === paperUpType.value)?.label || '')
 
 async function openPaperHistory(d) {
+  const seq = loadSeq
   paperUpType.value = d.doc_type
   paperHisVisible.value = true
   paperHisLoading.value = true
   paperHisDocs.value = []
   try {
     const data = await http.get(`/orders/${orderId.value}/paper/docs`, { params: { doc_type: d.doc_type } })
+    if (seq !== loadSeq) return
     paperHisDocs.value = data.docs || []
   } catch { /* 拦截器提示 */ } finally {
     paperHisLoading.value = false
@@ -1061,9 +1073,11 @@ function detailText(lg) {
   return ''
 }
 
-async function reload(seq) {
+let reloadSeq = 0
+async function reload(seq = loadSeq) {
   const id = orderId.value
-  const stale = () => seq != null && seq !== loadSeq
+  const request = ++reloadSeq
+  const stale = () => seq !== loadSeq || request !== reloadSeq
   const data = await http.get(`/orders/${id}`)
   if (stale()) return
   order.value = data.order
@@ -1081,10 +1095,12 @@ async function reload(seq) {
 }
 
 async function generate(mode) {
+  const seq = loadSeq
   if (generating.value) return
   generatingMode.value = mode
   try {
     const data = await http.post(`/orders/${orderId.value}/requirement/generate`, { mode }, { timeout: 300000 })
+    if (seq !== loadSeq) return
     if (data.source === 'ai') ElMessage.success('AI 生成完成，可在线编辑或直接下载')
     else if (data.parser === 'raw') {
       // 没能解析成九章：说明原因（未配置 AI / AI 失败），停留久一些让用户看清
@@ -1096,15 +1112,18 @@ async function generate(mode) {
     await reload()
     tab.value = 'doc'
   } finally {
-    generatingMode.value = ''
+    if (seq === loadSeq) generatingMode.value = ''
   }
 }
 
 async function openVersions() {
+  const seq = loadSeq
+  versions.value = []
   verVisible.value = true
   verLoading.value = true
   try {
     const data = await http.get(`/orders/${orderId.value}/requirement/versions`)
+    if (seq !== loadSeq) return
     versions.value = data.versions
   } finally {
     verLoading.value = false
@@ -1112,18 +1131,22 @@ async function openVersions() {
 }
 
 async function restoreVersion(v) {
+  const seq = loadSeq
   try {
-    await ElMessageBox.confirm(`确定回滚到 ${fmt(v.created_at)} 的版本吗？当前内容会先自动存档。`, '回滚需求书', {
-      confirmButtonText: '回滚', cancelButtonText: '取消', type: 'warning',
+    await ElMessageBox.confirm(`确定恢复到 ${fmt(v.created_at)} 的版本吗？如有当前内容，将先自动存档。`, '恢复需求书', {
+      confirmButtonText: '恢复', cancelButtonText: '取消', type: 'warning',
     })
   } catch { return }
+  if (seq !== loadSeq) return
   await http.post(`/orders/${orderId.value}/requirement/versions/${v.id}/restore`)
-  ElMessage.success('已回滚')
+  if (seq !== loadSeq) return
+  ElMessage.success('已恢复需求书')
   verVisible.value = false
   reload()
 }
 
 async function trashOrder() {
+  const seq = loadSeq
   try {
     await ElMessageBox.confirm(`确定将订单 ${order.value.id} 移入回收站吗？可随时在回收站恢复。`, '移入回收站', {
       confirmButtonText: '移入', cancelButtonText: '取消', type: 'warning', confirmButtonClass: 'el-button--danger',
@@ -1131,15 +1154,19 @@ async function trashOrder() {
   } catch { return }
   const pwd = await sensitiveConfirm({ title: '删除订单确认', content: '移入回收站需要密码二次确认' })
   if (pwd == null) return
+  if (seq !== loadSeq) return
   await http.delete(`/orders/${order.value.id}`, withConfirm(pwd))
+  if (seq !== loadSeq) return
   ElMessage.success('已移入回收站')
   router.push('/orders')
 }
 
 async function fetchSummary() {
+  const seq = loadSeq
   summaryLoading.value = true
   try {
     const data = await http.get(`/orders/${orderId.value}/ai/summary`, { timeout: 60000 })
+    if (seq !== loadSeq) return
     aiSummary.value = data.summary
     try { sessionStorage.setItem(`ai-sum-${orderId.value}`, data.summary) } catch { /* 隐私模式等场景忽略 */ }
   } catch { /* 拦截器处理 */ } finally { summaryLoading.value = false }
@@ -1167,11 +1194,13 @@ const deliverUrl = ref('')
 const deliverStatsData = ref(null)
 
 async function openDeliver() {
+  const seq = loadSeq
   try {
     const [link, stats] = await Promise.allSettled([
       http.get(`/orders/${order.value.id}/deliver-link`),
       http.get(`/orders/${order.value.id}/deliver-stats`),
     ])
+    if (seq !== loadSeq) return
     if (link.status === 'fulfilled') {
       deliverUrl.value = `${window.location.origin}/deliver/${link.value.token}`
       deliverOpen.value = true
@@ -1195,8 +1224,11 @@ function openDeliverPreview() {
 
 // 右栏「交付与验收」卡：进页即拉一次浏览/下载统计（同一接口，openDeliver 弹窗内仍会刷新）
 async function loadDeliverStats() {
+  const seq = loadSeq
   try {
-    deliverStatsData.value = await http.get(`/orders/${orderId.value}/deliver-stats`)
+    const data = await http.get(`/orders/${orderId.value}/deliver-stats`)
+    if (seq !== loadSeq) return
+    deliverStatsData.value = data
   } catch { /* 拦截器处理 */ }
 }
 
@@ -1204,8 +1236,10 @@ async function loadDeliverStats() {
 const revokeLoading = ref(false)
 
 async function revokeAccept() {
+  const seq = loadSeq
   const pwd = await sensitiveConfirm({ title: '撤销验收确认', content: '撤销客户验收标记需要密码二次确认' })
   if (pwd == null) return
+  if (seq !== loadSeq) return
   revokeLoading.value = true
   try {
     await http.post(`/orders/${orderId.value}/accept-revoke`, {}, withConfirm(pwd))
@@ -1222,6 +1256,7 @@ function preview(f) {
 }
 
 async function removeFile(f) {
+  const seq = loadSeq
   try {
     await ElMessageBox.confirm(`确定删除「${f.original_name}」吗？`, '删除文件', {
       confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning', confirmButtonClass: 'el-button--danger',
@@ -1229,17 +1264,20 @@ async function removeFile(f) {
   } catch { return }
   const pwd = await sensitiveConfirm({ title: '删除文件确认', content: '删除文件需要密码二次确认' })
   if (pwd == null) return
+  if (seq !== loadSeq) return
   await http.delete(`/files/${f.id}`, withConfirm(pwd))
   ElMessage.success('已删除')
   reload()
 }
 
 async function changeStatus(status) {
+  const seq = loadSeq
   try {
     await ElMessageBox.confirm(`确定将订单状态改为「${STATUS_TEXT[status]}」吗？`, '状态流转', {
       confirmButtonText: '确定', cancelButtonText: '取消', type: 'warning',
     })
   } catch { return }
+  if (seq !== loadSeq) return
   statusLoading.value = true
   try {
     await http.post(`/orders/${orderId.value}/status`, { status })
@@ -1278,6 +1316,7 @@ async function submitRevert() {
 }
 
 async function cancelRevert() {
+  const seq = loadSeq
   const req = order.value?.status_revert
   if (!req) return
   try {
@@ -1285,6 +1324,7 @@ async function cancelRevert() {
       confirmButtonText: '确定撤回', cancelButtonText: '取消', type: 'warning',
     })
   } catch { return }
+  if (seq !== loadSeq) return
   revertLoading.value = true
   try {
     await http.post(`/status-reverts/${req.id}/cancel`)
@@ -1296,6 +1336,7 @@ async function cancelRevert() {
 }
 
 async function reviewRevert(action) {
+  const seq = loadSeq
   const req = order.value?.status_revert
   if (!req) return
   const approve = action === 'approve'
@@ -1316,6 +1357,7 @@ async function reviewRevert(action) {
     )
     note = (value || '').trim()
   } catch { return }
+  if (seq !== loadSeq) return
   reviewLoading.value = true
   try {
     await http.post(`/status-reverts/${req.id}/review`, { action, note: note || null })
@@ -1339,6 +1381,7 @@ async function changeDeploy(v) {
 }
 
 function openEdit() {
+  if (!canEdit.value || saving.value || !order.value) return
   const o = order.value
   Object.assign(editForm, {
     title: o.title,
@@ -1355,7 +1398,18 @@ function openEdit() {
     source_requirement: o.source_requirement || '',
     source_apply_mode: o.source_apply_mode || 'reference',
   })
+  editBaseline = { ...editForm }
+  parsingSource.value = false
   editVisible.value = true
+}
+
+function expectedPrice() {
+  if (editForm.quality_code === editBaseline.quality_code) return editBaseline.owner_price
+  return qualities.value.find(q => q.code === editForm.quality_code)?.owner_price
+}
+
+function onQualityChange() {
+  editForm.owner_price = expectedPrice()
 }
 
 const editFormRef = ref(null)
@@ -1369,7 +1423,7 @@ const editRules = {
   owner_price: [
     {
       validator: (_rule, value, cb) => (value == null || Number(value) >= 0
-        ? cb() : cb(new Error('真实价不能为负数'))),
+        ? cb() : cb(new Error('成交价不能为负数'))),
       trigger: 'blur',
     },
   ],
@@ -1386,47 +1440,54 @@ const editRules = {
   ],
 }
 
+function changedFields() {
+  const keys = ['title', 'project_type', 'tech_stack', 'customer_info', 'remark']
+  if (auth.isStaffView) {
+    keys.push('source_requirement', 'requirement_notes')
+    if (editForm.source_requirement?.trim()) keys.push('source_apply_mode')
+  }
+  if (auth.isAdmin) keys.push('quality_code', 'deadline', 'agent_username', 'assignee_username')
+
+  // 用打开时的快照比对，未触碰的字段即使被他人更新，也不会被旧表单覆盖。
+  const payload = {}
+  const normalize = value => typeof value === 'string' ? value.trim() || null : value ?? null
+  for (const key of keys) {
+    const value = normalize(editForm[key])
+    if (value !== normalize(editBaseline[key])) payload[key] = key.endsWith('_username') ? value || '' : value
+  }
+  // 改品质会自动重新计价。只有手动覆盖公式价才提交成交价并触发密码确认。
+  if (auth.isAdmin && editForm.owner_price != null && Number(editForm.owner_price) !== Number(expectedPrice())) {
+    payload.owner_price = editForm.owner_price
+  }
+  return payload
+}
+
 async function saveEdit() {
-  if (editFormRef.value) {
-    try {
-      await editFormRef.value.validate()
-    } catch {
-      return
-    }
-  }
-  let confirmPwd = null
-  const priceChanged = auth.isAdmin && editForm.owner_price != null
-    && Number(editForm.owner_price) !== Number(order.value.owner_price)
-  if (priceChanged) {
-    confirmPwd = await sensitiveConfirm({ title: '修改真实价确认', content: '调整真实价需要密码二次确认' })
-    if (confirmPwd == null) return
-  }
+  if (!canEdit.value || saving.value || parsingSource.value || !editFormRef.value) return
+  const seq = loadSeq
   saving.value = true
   try {
-    const payload = {
-      title: editForm.title,
-      project_type: editForm.project_type || null,
-      tech_stack: editForm.tech_stack || null,
-      quality_code: editForm.quality_code,
-      deadline: editForm.deadline || null,
-      customer_info: editForm.customer_info,
-      remark: editForm.remark,
-      agent_username: editForm.agent_username || '',
-      assignee_username: editForm.assignee_username || '',
+    const valid = await editFormRef.value.validate().catch(() => false)
+    if (!valid || seq !== loadSeq || !editVisible.value) return
+    const payload = changedFields()
+    if (!Object.keys(payload).length) {
+      editVisible.value = false
+      return
     }
-    // 原始需求资料仅工作人员可见/可改；代理视图无这些字段
-    if (auth.isStaffView) {
-      payload.requirement_notes = editForm.requirement_notes || null
-      payload.source_requirement = editForm.source_requirement || null
-      if (editForm.source_requirement) payload.source_apply_mode = editForm.source_apply_mode
+    let confirmPwd = null
+    if (payload.owner_price != null) {
+      confirmPwd = await sensitiveConfirm({ title: '修改成交价确认', content: `本单成交价将改为 ¥${payload.owner_price}，请确认密码` })
+      if (confirmPwd == null || seq !== loadSeq) return
     }
-    // 只在管理员真的改了真实价时才携带：只改品质时让后端按新品质自动重算，
-    // 且不会因携带旧价触发后端对品质变更路径的无条件密码确认（403）
-    if (priceChanged) payload.owner_price = editForm.owner_price
     await http.patch(`/orders/${orderId.value}`, payload, confirmPwd ? withConfirm(confirmPwd) : {})
+    if (seq !== loadSeq) return
     ElMessage.success('已保存')
     editVisible.value = false
-    reload()
+    await reload()
+    if (seq === loadSeq && payload.project_type) {
+      if (paperTabVisible.value) await loadPaper()
+      else if (tab.value === 'paper') tab.value = 'doc'
+    }
   } finally {
     saving.value = false
   }
@@ -1434,12 +1495,14 @@ async function saveEdit() {
 
 /** 代理确认开工：需求书已与客户定稿，由代理通知后台开始制作（订单转为「制作中」） */
 async function confirmStart() {
+  const seq = loadSeq
   try {
     await ElMessageBox.confirm('确认客户已定稿需求书并开始制作？确认后订单将转为「制作中」，管理员与写手会收到开工通知。', '确认开工', {
       type: 'warning', confirmButtonText: '确认开工', cancelButtonText: '再等等',
     })
   } catch { return }
   try {
+    if (seq !== loadSeq) return
     await http.post(`/orders/${orderId.value}/start-production`, {}, { timeout: 60000 })
     ElMessage.success('已通知后台开始制作')
     reload()
@@ -1450,12 +1513,14 @@ async function confirmStart() {
 
 /** 删除当前需求书：删除前会自动存档，可从「历史版本」恢复 */
 async function deleteRequirement() {
+  const seq = loadSeq
   try {
     await ElMessageBox.confirm('确定删除当前需求书？删除前会自动保存历史版本，可随时从「历史版本」恢复。', '删除需求书', {
       type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消',
     })
   } catch { return }
   try {
+    if (seq !== loadSeq) return
     await http.delete(`/orders/${orderId.value}/requirement`)
     ElMessage.success('需求书已删除')
     reload()
@@ -1466,6 +1531,7 @@ async function deleteRequirement() {
 
 /** 需求书「上传替换」：把整份需求书文件交给后端解析，并替换当前需求书 */
 function uploadReplaceRequirement() {
+  const seq = loadSeq
   const input = document.createElement('input')
   input.type = 'file'
   input.accept = '.json,.docx,.pdf,.txt,.md'
@@ -1474,13 +1540,26 @@ function uploadReplaceRequirement() {
     if (!file) return
     const fd = new FormData()
     fd.append('file', file)
+    if (seq !== loadSeq) return
+    if (order.value?.has_requirement) {
+      try {
+        await ElMessageBox.confirm(`确定用「${file.name}」替换当前需求书吗？原版本将保留在历史版本中。`, '上传替换', {
+          confirmButtonText: '替换', cancelButtonText: '取消', type: 'warning',
+        })
+      } catch { return }
+    }
+    if (seq !== loadSeq || generating.value) return
+    generatingMode.value = 'upload'
     ElMessage.info('正在解析上传的需求书…')
     try {
       const res = await http.post(`/orders/${orderId.value}/requirement/upload`, fd, { timeout: 120000 })
+      if (seq !== loadSeq) return
       ElMessage.success(res.note || '需求书已替换')
       reload()
     } catch (err) {
       ElMessage.error(err?.response?.data?.detail || '上传失败，请检查文件格式')
+    } finally {
+      if (seq === loadSeq) generatingMode.value = ''
     }
   }
   input.click()
@@ -1504,11 +1583,16 @@ const diffLoading = ref(false)
 const diffAiLoading = ref(false)
 
 async function openDiff() {
+  const seq = loadSeq
   diffVisible.value = true
-  if (diffVersions.value.length) return
+  diffData.value = null
+  diffVersions.value = []
+  diffVersionId.value = null
+  ++diffSeq
   diffVersionsLoading.value = true
   try {
     const data = await http.get(`/orders/${orderId.value}/requirement/versions`)
+    if (seq !== loadSeq) return
     diffVersions.value = data.versions
     if (data.versions.length && !diffVersionId.value) {
       diffVersionId.value = data.versions[0].id
@@ -1552,18 +1636,22 @@ function noteColor(role) {
 }
 
 async function loadNotes() {
+  const seq = loadSeq
   try {
     const data = await http.get(`/orders/${orderId.value}/notes`)
+    if (seq !== loadSeq) return
     notes.value = data.notes
   } catch { /* 拦截器处理 */ }
 }
 
 async function addNote() {
+  const seq = loadSeq
   const content = noteText.value.trim()
   if (!content) return
   noteSaving.value = true
   try {
     await http.post(`/orders/${orderId.value}/notes`, { content })
+    if (seq !== loadSeq) return
     noteText.value = ''
     ElMessage.success('已记录')
     loadNotes()
@@ -1581,13 +1669,13 @@ async function loadMeta() {
     aiReady.value = false
     watermarkOn.value = true
   }
-  if (auth.isStaffView) {
+  if (auth.isAdmin) {
     try {
-      const q = await http.get('/qualities')
+      const q = await http.get('/qualities', { params: { enabled_only: true } })
       qualities.value = q.qualities || []
       const u = await http.get('/users')
-      agents.value = (u.items || []).filter((x) => x.role === 'agent')
-      staffList.value = (u.items || []).filter((x) => ['admin', 'staff'].includes(x.role))
+      agents.value = (u.items || []).filter((x) => x.role === 'agent' && x.is_active)
+      staffList.value = (u.items || []).filter((x) => ['admin', 'staff'].includes(x.role) && x.is_active)
     } catch { /* 非管理角色或网络异常时保持空列表 */ }
   }
 }
@@ -1595,6 +1683,23 @@ async function loadMeta() {
 async function loadPage() {
   const my = ++loadSeq
   orderId.value = String(route.params.id || '')
+  ++diffSeq
+  tab.value = 'doc'
+  editVisible.value = false
+  editBaseline = {}
+  videoVisible.value = false
+  verVisible.value = false
+  diffVisible.value = false
+  revertVisible.value = false
+  deliverOpen.value = false
+  deliverUrl.value = ''
+  paperUpVisible.value = false
+  paperHisVisible.value = false
+  noteText.value = ''
+  generatingMode.value = ''
+  diffLoading.value = false
+  diffAiLoading.value = false
+  if (!orderId.value) return
   order.value = null
   loadError.value = ''
   previewDoc.value = null
@@ -1613,7 +1718,7 @@ async function loadPage() {
     if (my !== loadSeq) return
     await Promise.allSettled([loadNotes(), loadDeliverStats(), loadMeta(), loadPaper()])
     if (my !== loadSeq) return
-    if (route.query.edit === '1' && auth.isStaffView) openEdit()
+    if (route.query.edit === '1' && canEdit.value) openEdit()
   } catch (e) {
     // 加载失败要落到错误态（可重试/返回），而不是退回骨架屏永久“加载中”
     if (my === loadSeq) {
@@ -1633,23 +1738,29 @@ const orderId = ref('')
 
 watch(() => route.params.id, () => { loadPage() })
 onMounted(() => { loadPage() })
-onBeforeUnmount(() => { loadSeq++ })
+onBeforeUnmount(() => { loadSeq++; diffSeq++ })
 /** 编辑弹窗里的「上传文档替换」：只解析文档并回填原始需求全文，点保存后才生效 */
 function pickSourceFile() {
+  if (saving.value || parsingSource.value || !auth.isStaffView) return
+  const baseline = editBaseline
   const input = document.createElement('input')
   input.type = 'file'
   input.accept = '.docx,.pdf,.txt,.md,.json'
   input.onchange = async () => {
     const file = input.files && input.files[0]
-    if (!file) return
+    if (!file || baseline !== editBaseline || !editVisible.value || saving.value) return
+    parsingSource.value = true
     const fd = new FormData()
     fd.append('file', file)
     try {
       const res = await http.post('/orders/parse-requirement-file', fd, { timeout: 120000 })
+      if (baseline !== editBaseline || !editVisible.value) return
       editForm.source_requirement = res.text || ''
       ElMessage.success(`已解析 ${file.name}（${res.chars || 0}字），保存后生效`)
     } catch (err) {
       ElMessage.error('解析失败：' + (err?.response?.data?.detail || '请检查文件格式'))
+    } finally {
+      if (baseline === editBaseline) parsingSource.value = false
     }
   }
   input.click()
@@ -1660,7 +1771,7 @@ function pickSourceFile() {
 /* ===== 页面容器（全宽，间距由 page-shell 统一） ===== */
 .order-detail { position: relative; width: 100%; }
 .od-error-card { padding: 56px 20px; }
-.head-card { margin-bottom: 0; }
+.head-card { margin-bottom: 18px; overflow-wrap: anywhere; }
 
 /* ===== 左右分栏：minmax(0,1fr) 主栏 + 340px 右栏（≤1000px 单列） ===== */
 .od-layout {
@@ -1965,7 +2076,13 @@ html.light .strip-sub.cd-soon { color: #b77900; }
 @media (max-width: 768px) {
   /* 指标磁贴固定 2 列，视频列表/跟进输入纵向堆叠 */
   .info-strip { grid-template-columns: repeat(2, 1fr); }
-  .edit-row { grid-template-columns: 1fr; }
+  .edit-row { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .head-actions, .doc-btns { gap: 6px; }
+  .head-actions .el-button, .doc-btns .el-button, .empty-btns .el-button {
+    min-height: 32px; margin-left: 0; max-width: 100%; white-space: normal; height: auto; line-height: 1.4;
+  }
+  .order-title { font-size: 18px; }
+  .strip-value, .meta-value { overflow-wrap: anywhere; }
   .side-meta { grid-template-columns: 1fr; }
   .side-meta .meta-cell { padding-right: 0; }
   .flow-steps { padding: 8px 0; }

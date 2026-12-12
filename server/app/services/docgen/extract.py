@@ -42,7 +42,10 @@ def extract_text(filename: str, data: bytes) -> tuple[str, bool]:
         except (ValueError, TypeError):
             return text, False
     if ext == ".docx":
-        return _docx_text(io.BytesIO(data)), False
+        try:
+            return _docx_text(io.BytesIO(data)), False
+        except Exception as exc:  # python-docx 对损坏的压缩包、缺失部件、XML 格式错误抛不同异常
+            raise ValueError("Word 文档解析失败，请检查文件是否损坏或加密，并另存为 .docx") from exc
     if ext == ".pdf":
         return _pdf_text(io.BytesIO(data)), False
     raise ValueError(f"不支持的格式「{ext}」")
@@ -88,7 +91,7 @@ def _table_to_markdown(table) -> str:
     for row in table.rows:
         cells = []
         for c in row.cells:
-            text = " ".join(c.text.split()).replace("|", "\\|")
+            text = " ".join(c.text.split()).replace("\\", "\\\\").replace("|", "\\|")
             cells.append(text)
         grid.append(cells)
     grid = [r for r in grid if any(c for c in r)]

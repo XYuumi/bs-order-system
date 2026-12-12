@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import io
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Iterable, Iterator, Sequence
 
 from openpyxl import Workbook, load_workbook
@@ -183,12 +183,11 @@ def parse_decimal(
 def _check_money(amount: Decimal, *, field: str, maximum: Decimal) -> Decimal:
     if not amount.is_finite():
         raise ValueError(f"{field}必须是数字")
-    amount = amount.quantize(Decimal("0.01"))
     if amount < 0:
         raise ValueError(f"{field}不能小于 0")
     if amount > maximum:
         raise ValueError(f"{field}不能超过 {maximum:.0f}")
-    return amount
+    return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def order_export_headers(include_owner: bool) -> list[str]:
@@ -266,8 +265,8 @@ def build_workbook(
         cell = WriteOnlyCell(ws, value=title)
         cell.font = Font(bold=True)
         header_cells.append(cell)
-    ws.append(header_cells)
     ws.freeze_panes = "A2"
+    ws.append(header_cells)
     for row in rows:
         ws.append([safe_cell(value) for value in row])
     buffer = io.BytesIO()
@@ -338,8 +337,10 @@ def read_sheet(
 
     try:
         ws = wb.active
-        if ws is None:
+        if ws is None or not hasattr(ws, "iter_rows"):
             raise ExcelError("文件中没有可用的工作表")
+        # 导出工具可能写入不准确的 dimension，按工作表实际 XML 读取，避免静默丢行。
+        ws.reset_dimensions()
         rows = ws.iter_rows(values_only=True)
         raw_headers = next(rows, None)
         if not raw_headers or not any(clean_text(value) for value in raw_headers):
@@ -372,6 +373,10 @@ def read_sheet(
         if not collected:
             raise ExcelError("没有可导入的数据行")
         return headers, collected
+    except ExcelError:
+        raise
+    except Exception as exc:  # read_only 模式下，损坏的行可能到迭代时才触发解析异常
+        raise ExcelError("工作表内容损坏，无法解析，请用 Excel 重新另存为 .xlsx") from exc
     finally:
         wb.close()
 

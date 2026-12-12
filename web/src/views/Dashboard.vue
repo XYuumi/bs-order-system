@@ -24,7 +24,7 @@
               <button v-if="auth.isAdmin" class="w-btn" @click="openReport">
                 <Icon icon="ri:sparkling-2-line" /> AI 经营报告
               </button>
-              <button class="w-btn ghost" title="刷新数据" @click="load">
+              <button class="w-btn ghost" title="刷新数据" :disabled="loading" @click="load">
                 <Icon icon="ri:refresh-line" :class="{ spin: loading }" /> 刷新
               </button>
               <!-- 「重置布局 / 存为默认布局」不常用，收进下拉，按钮行不至于太挤 -->
@@ -51,7 +51,7 @@
             <b><CountTo :target="Number(kpis.active_orders || 0)" /></b>
           </div>
           <div class="ws-cell">
-            <span>本周完成</span>
+            <span>近7天完成</span>
             <b><CountTo :target="Number(kpis.week_completed || 0)" /></b>
           </div>
           <div class="ws-cell">
@@ -69,7 +69,7 @@
           :icon="st.icon" :color="st.color" :delta="st.delta" :sub="st.sub"
           :delta-label="st.deltaLabel || '较上周'"
           :style="{ animationDelay: `${i * 60}ms` }"
-          clickable @click="st.to && router.push(st.to)"
+          :clickable="!!st.to" @click="st.to && router.push(st.to)"
         />
       </div>
 
@@ -82,21 +82,28 @@
             <p>逾期与 {{ risk.days || 3 }} 天内到期</p>
           </div>
         </div>
-        <div class="rc-counts">
+        <div v-if="riskState === 'ready'" class="rc-counts">
           <div class="rc-count danger"><b>{{ risk.summary?.overdue ?? 0 }}</b><span>已逾期</span></div>
           <div class="rc-count warn"><b>{{ risk.summary?.soon ?? 0 }}</b><span>即将到期</span></div>
         </div>
-        <ul v-if="riskItems.length" class="rc-list">
-          <li v-for="it in riskItems" :key="it.id" @click="router.push('/orders/' + it.id)">
+        <div v-if="riskState === 'loading'" class="rc-empty" role="status">正在核对交期…</div>
+        <div v-else-if="riskState === 'error'" class="rc-empty" role="alert">
+          无法获取交期风险
+          <el-button text type="primary" @click="loadRisk">重试</el-button>
+        </div>
+        <ul v-else-if="riskItems.length" class="rc-list">
+          <li v-for="it in riskItems" :key="it.id">
+            <router-link class="rc-row" :to="'/orders/' + it.id">
             <StatusTag :status="it.status" />
             <b class="rc-order">{{ it.id }}</b>
             <span class="rc-name" :title="it.title">{{ it.title }}</span>
             <span class="rc-days" :class="it.days_left < 0 ? 'danger' : 'warn'">{{ it.days_left < 0 ? '逾期 ' + (-it.days_left) + ' 天' : it.days_left === 0 ? '今天到期' : '剩 ' + it.days_left + ' 天' }}</span>
+            </router-link>
           </li>
         </ul>
         <div v-else class="rc-empty">
           <Icon icon="ri:shield-check-line" />
-          <span>暂无交期风险，所有进行中订单都在安全期内</span>
+          <span>暂无逾期或临近交期的订单</span>
         </div>
         <router-link to="/orders" class="link rc-link">查看全部 <Icon icon="ri:arrow-right-s-line" /></router-link>
       </section>
@@ -113,13 +120,13 @@
         class="dash-grid" :class="gridActive ? 'grid-stack' : 'dash-grid-static'"
       >
         <!-- 订单趋势 -->
-        <div class="grid-stack-item" gs-id="trend" gs-w="8" gs-h="14" gs-min-w="4" gs-min-h="9">
+        <div class="grid-stack-item" gs-id="trend" gs-w="8" gs-h="18" gs-min-w="4" gs-min-h="9">
           <div class="grid-stack-item-content">
             <div class="dash-card">
               <div class="dc-head gs-head">
                 <div>
                   <h4>订单趋势</h4>
-                  <p>近 12 个月 · 单量 / {{ showMoney ? '收入' : '完成' }}</p>
+                  <p>近 12 个月 · 单量{{ showMoney ? ' / 收入' : '' }}</p>
                 </div>
                 <router-link to="/orders" class="link">订单列表 <Icon icon="ri:arrow-right-s-line" /></router-link>
               </div>
@@ -129,7 +136,7 @@
         </div>
 
         <!-- 本月概览 -->
-        <div class="grid-stack-item" gs-id="overview" gs-w="4" gs-h="14" gs-min-w="3" gs-min-h="9">
+        <div class="grid-stack-item" gs-id="overview" gs-w="4" gs-h="18" gs-min-w="3" gs-min-h="9">
           <div class="grid-stack-item-content">
             <div class="dash-card">
               <div class="dc-head gs-head">
@@ -144,7 +151,7 @@
                       v-if="showMoney" :target="Number(kpis.month_income_cal ?? kpis.month_income ?? 0)"
                       prefix="¥"
                     />
-                    <CountTo v-else :target="Number(kpis.month_new || 0)" />
+                    <CountTo v-else :target="Number(cards.this_month || 0)" />
                     <span v-if="monthDelta != null" class="delta" :class="monthDelta >= 0 ? 'up' : 'down'">
                       <Icon :icon="monthDelta >= 0 ? 'ri:arrow-up-s-fill' : 'ri:arrow-down-s-fill'" />
                       {{ Math.abs(monthDelta) }}%
@@ -155,9 +162,9 @@
                   </div>
                 </div>
                 <div class="ov-mini-grid">
-                  <div class="ov-mini"><b>{{ kpis.month_new ?? 0 }}</b><span>本月新增</span></div>
+                  <div class="ov-mini"><b>{{ cards.this_month ?? 0 }}</b><span>本月新增</span></div>
                   <div class="ov-mini"><b>{{ kpis.active_orders ?? 0 }}</b><span>进行中</span></div>
-                  <div class="ov-mini"><b>{{ showMoney ? '¥' + Number(cards.avg_price ?? 0).toLocaleString() : (kpis.week_completed ?? 0) }}</b><span>{{ showMoney ? '平均客单价' : '本周完成' }}</span></div>
+                  <div class="ov-mini"><b>{{ showMoney ? '¥' + Number(cards.avg_price ?? 0).toLocaleString() : (kpis.week_completed ?? 0) }}</b><span>{{ showMoney ? '平均客单价' : '近7天完成' }}</span></div>
                   <div class="ov-mini"><b>{{ cards.on_time_rate != null ? cards.on_time_rate + '%' : '—' }}</b><span>按时交付</span></div>
                 </div>
                 <div class="status-bar">
@@ -418,9 +425,20 @@ const data = ref({
   agent_rank: [], recent: [], due_soon: [], kpis: {}, radar: [], activity_heatmap: [],
 })
 const risk = ref({ days: 3, summary: {}, overdue: [], soon: [] })
+const riskState = ref('loading')
+let riskRequest = 0
 const riskItems = computed(() => [...(risk.value.overdue || []), ...(risk.value.soon || [])].slice(0, 3))
 async function loadRisk() {
-  try { risk.value = await http.get('/stats/deadline-risk', { params: { days: 3 } }) } catch { /* 非关键数据，忽略 */ }
+  const request = ++riskRequest
+  riskState.value = 'loading'
+  try {
+    const result = await http.get('/stats/deadline-risk', { params: { days: 3 } })
+    if (request !== riskRequest) return
+    risk.value = result
+    riskState.value = 'ready'
+  } catch {
+    if (request === riskRequest) riskState.value = 'error'
+  }
 }
 
 const greeting = computed(() => {
@@ -441,20 +459,18 @@ const kpis = computed(() => data.value.kpis || {})
 // fail-closed：字段缺失（旧后端 / 响应裁剪 / 局部报错）时按「不可见」处理，
 // 避免契约漂移时默认泄露真实价。
 const showMoney = computed(() => data.value.show_money === true)
-const monthDelta = computed(() =>
-  kpis.value.month_income_cal_delta != null ? kpis.value.month_income_cal_delta : kpis.value.month_income_delta
-)
+const monthDelta = computed(() => showMoney.value ? kpis.value.month_income_cal_delta : null)
 
 const statCards = computed(() => {
   const n = (v) => Number(v ?? 0)
   const income = showMoney.value
-    ? { label: auth.isAgent ? '总收入' : '总收入（已结单）', value: n(cards.value.income), prefix: '¥', icon: 'ri:money-cny-circle-line', color: '#38c0fc', delta: kpis.value.month_income_delta, to: '/orders' }
+    ? { label: auth.isAgent ? '总收入' : '总收入（已结单）', value: n(cards.value.income), prefix: '¥', icon: 'ri:money-cny-circle-line', color: '#38c0fc', delta: kpis.value.month_income_delta, deltaLabel: '近30天环比', to: '/orders' }
     : { label: '按时交付率', value: cards.value.on_time_rate != null ? cards.value.on_time_rate + '%' : '—', icon: 'ri:time-line', color: '#38c0fc', sub: '按完成时间对比交付期限' }
   return [
     income,
-    { label: '总单量', value: n(cards.value.total), icon: 'ri:stack-line', color: '#5d87ff', delta: kpis.value.week_new_delta, to: '/orders' },
+    { label: '总单量', value: n(cards.value.total), icon: 'ri:stack-line', color: '#5d87ff', delta: kpis.value.week_new_delta, deltaLabel: '近7天新增环比', sub: `近7天新增 ${kpis.value.week_new ?? 0} 单`, to: '/orders' },
     { label: '已结单', value: n(cards.value.closed), icon: 'ri:checkbox-circle-line', color: '#13deb9', sub: `完成 ${cards.value.completed ?? 0} 单`, to: '/orders' },
-    { label: '制作中', value: n(cards.value.in_progress), icon: 'ri:loader-4-line', color: '#ffae1f', sub: `本周完成 ${kpis.value.week_completed ?? 0} 单`, to: '/orders' },
+    { label: '制作中（含售后）', value: n(cards.value.in_progress), icon: 'ri:loader-4-line', color: '#ffae1f', sub: `近7天完成 ${kpis.value.week_completed ?? 0} 单`, to: '/orders' },
   ]
 })
 
@@ -639,27 +655,22 @@ const GRID_OPTIONS = {
   handle: '.gs-head', resizable: { handles: 'se' }, animate: true,
   float: true, // 拖动 / 缩放后自动上移补位，不留空洞
 }
-// 管理员默认布局（含「代理排行」卡片）：三行，前两行等高。
-// 注意网格的一行是 22px（含间距）：h=14 的卡片约 308px，刚好放标题 + 图表或列表。
+// 首行给本月概览保留状态和品质分布的空间。已保存的布局仍按用户设置。
 const DEFAULT_LAYOUT = [
-  { id: 'trend', x: 0, y: 0, w: 8, h: 14 },
-  { id: 'overview', x: 8, y: 0, w: 4, h: 14 },
-  { id: 'recent', x: 0, y: 14, w: 5, h: 14 },
-  { id: 'due', x: 5, y: 14, w: 3, h: 14 },
-  { id: 'cat', x: 8, y: 14, w: 4, h: 14 },
-  { id: 'rank', x: 0, y: 28, w: 4, h: 12 },
-  { id: 'heat', x: 4, y: 28, w: 4, h: 12 },
-  { id: 'radar', x: 8, y: 28, w: 4, h: 12 },
+  { id: 'trend', x: 0, y: 0, w: 8, h: 18 },
+  { id: 'overview', x: 8, y: 0, w: 4, h: 18 },
+  { id: 'recent', x: 0, y: 18, w: 5, h: 14 },
+  { id: 'due', x: 5, y: 18, w: 3, h: 14 },
+  { id: 'cat', x: 8, y: 18, w: 4, h: 14 },
+  { id: 'rank', x: 0, y: 32, w: 4, h: 12 },
+  { id: 'heat', x: 4, y: 32, w: 4, h: 12 },
+  { id: 'radar', x: 8, y: 32, w: 4, h: 12 },
 ]
 // 普通用户默认布局：没有代理排行卡片，热力图与雷达图各占一半
 const DEFAULT_LAYOUT_USER = [
-  { id: 'trend', x: 0, y: 0, w: 8, h: 14 },
-  { id: 'overview', x: 8, y: 0, w: 4, h: 14 },
-  { id: 'recent', x: 0, y: 14, w: 5, h: 14 },
-  { id: 'due', x: 5, y: 14, w: 3, h: 14 },
-  { id: 'cat', x: 8, y: 14, w: 4, h: 14 },
-  { id: 'heat', x: 0, y: 28, w: 6, h: 12 },
-  { id: 'radar', x: 6, y: 28, w: 6, h: 12 },
+  ...DEFAULT_LAYOUT.slice(0, 5).map(item => ({ ...item })),
+  { id: 'heat', x: 0, y: 32, w: 6, h: 12 },
+  { id: 'radar', x: 6, y: 32, w: 6, h: 12 },
 ]
 
 const gridEl = ref(null)
@@ -801,6 +812,7 @@ async function saveAsDefault() {
 }
 
 async function load() {
+  loadRisk()
   loading.value = true
   error.value = ''
   try {
@@ -823,7 +835,6 @@ onMounted(() => {
   gridActive.value = window.innerWidth > GRID_BREAKPOINT
   window.addEventListener('resize', onGridResize)
   load()
-  loadRisk()
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onGridResize)
@@ -955,10 +966,10 @@ html.light .w-btn.primary { background: var(--brand); border-color: var(--brand)
   display: flex; flex-direction: column; gap: 2px;
   backdrop-filter: blur(8px);
 }
-.ws-cell span { font-size: 10.5px; color: rgba(255,255,255,.55); }
+.ws-cell > span { font-size: 12px; color: rgba(255,255,255,.75); }
 .ws-cell b { font-size: 18px; color: #fff; font-variant-numeric: tabular-nums; }
 html.light .ws-cell { background: rgba(255,255,255,.7); border-color: var(--border); }
-html.light .ws-cell span { color: var(--text-3); }
+html.light .ws-cell > span { color: var(--text-2); }
 html.light .ws-cell b { color: var(--text); }
 .spin { animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -988,13 +999,15 @@ html.light .ws-cell b { color: var(--text); }
 .rc-count.warn { background: var(--warning-weak); border-color: rgba(255,174,31,.16); }
 .rc-count.warn b { color: var(--warning); }
 .rc-count.warn span { color: var(--warning); opacity: .85; }
+html.light .rc-count.warn :is(b, span) { color: #8a5000; opacity: 1; }
+html.light .rc-count.danger :is(b, span), html.light .rc-days.danger { color: #b52b32; opacity: 1; }
 .rc-list { list-style: none; margin: 0; padding: 0; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-.rc-list li {
+.rc-row {
   display: flex; align-items: center; gap: 8px; min-width: 0;
   padding: 6px 9px; border-radius: var(--radius-sm); cursor: pointer;
   background: var(--card-2); transition: background .15s;
 }
-.rc-list li:hover { background: var(--hover); }
+.rc-row:hover { background: var(--hover); }
 .rc-order { font-size: 11.5px; font-weight: 600; color: var(--text-2); font-variant-numeric: tabular-nums; flex: none; }
 .rc-name { flex: 1; min-width: 0; font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rc-days { flex: none; font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 999px; }
@@ -1058,6 +1071,11 @@ html.light .ws-cell b { color: var(--text); }
 
 /* 概览 */
 .ov-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+/* 旧布局或手动压缩的卡片仍要能读到完整状态与品质分布。 */
+.dash-grid.grid-stack .ov-body { overflow-y: auto; overflow-x: hidden; }
+.dash-grid.grid-stack [gs-id="overview"] .ov-hero { padding-block: 10px; }
+.ov-body > * { flex-shrink: 0; }
+.ov-mini-grid { container-type: inline-size; }
 .ov-hero {
   padding: 13px 14px; border-radius: var(--radius);
   background: linear-gradient(135deg, rgba(93,135,255,.12), rgba(19,222,185,.05));
@@ -1077,6 +1095,10 @@ html.light .ws-cell b { color: var(--text); }
 }
 .ov-mini b { font-size: 16px; color: var(--text); font-variant-numeric: tabular-nums; }
 .ov-mini span { font-size: 10.5px; color: var(--text-3); white-space: nowrap; }
+@container (max-width: 300px) {
+  .ov-mini b { font-size: 13px; overflow-wrap: anywhere; }
+  .ov-mini span { white-space: normal; }
+}
 .status-bar { display: flex; gap: 2px; height: 6px; border-radius: 3px; overflow: hidden; background: var(--card-2); }
 .status-bar span { transition: width .4s ease; }
 .status-legend { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 12px; }
@@ -1219,8 +1241,23 @@ html.light .ws-cell b { color: var(--text); }
   .recent-row { flex-wrap: wrap; row-gap: 5px; padding: 9px 6px; }
   .recent-row .row-main { flex: 1 0 100%; }
   .recent-row .row-meta { width: 100%; justify-content: flex-end; }
-  .welcome-side { flex-direction: column; }
-  .ws-cell { flex-direction: row; align-items: center; justify-content: space-between; }
+  .welcome { padding: 16px; gap: 14px; }
+  .welcome-side { gap: 6px; }
+  .ws-cell { padding: 8px 2px; align-items: center; }
+  .ws-cell b { font-size: 17px; }
+  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .stat-grid :deep(.stat-card) { min-height: 96px; padding: 12px; align-items: flex-start; }
+  .stat-grid :deep(.stat-icon) { display: none; }
+  .stat-grid :deep(.stat-value) { min-height: 24px; font-size: 20px; overflow-wrap: anywhere; }
+  .stat-grid :deep(.stat-delta) { flex-wrap: wrap; gap: 3px; }
+  .risk-card { padding: 14px; gap: 10px; }
+  .rc-counts { gap: 6px; margin-left: auto; }
+  .rc-count { padding: 6px; }
+  .rc-count b { font-size: 16px; }
+  .rc-link { order: 4; }
+  .rc-row { display: grid; grid-template-columns: auto 1fr auto; gap: 6px; padding: 9px; }
+  .rc-name { grid-column: 1 / -1; grid-row: 1; font-size: 13px; }
+  .rc-order { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .welcome-title { font-size: 20px; }
 }
 </style>

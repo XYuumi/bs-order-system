@@ -15,7 +15,7 @@ from ..deps import get_current_user, require_admin, require_password_confirm
 from ..models import Quality, User
 from ..ratelimit import client_ip, rate_limit
 from ..schemas import QualityUpdateIn
-from ..services.pricing import compute_prices, get_base_prices, quality_view
+from ..services.pricing import compute_prices, get_base_prices, money, quality_view
 from ..services.settings_svc import SECRET_KEYS, get_setting, get_settings_map, set_setting
 from ..services.oplog import log_op
 from ..urlguard import UnsafeUrlError, assert_safe_url
@@ -70,6 +70,16 @@ def _text(value, name: str, max_len: int) -> str:
     if len(text) > max_len:
         raise HTTPException(status_code=400, detail=f"{name} 最多 {max_len} 个字符")
     return text
+
+
+def _validate_quality_price(db: Session, quality: Quality) -> None:
+    owner, writer, _ = compute_prices(db, quality)
+    if max(owner, writer) > 99_999_999.99:
+        raise HTTPException(status_code=400, detail=f"{quality.name}品质的计算价格超出订单金额上限，请调低基础价或倍率")
+    if owner < writer:
+        raise HTTPException(status_code=400, detail=(
+            f"{quality.name}品质的成交价（¥{owner}）不能低于代理价（写手价 ¥{writer}），请调整价格或倍率"
+        ))
 
 
 @router.put("/settings")
@@ -152,6 +162,10 @@ def update_settings(
             changed[k] = v
     if not changed:
         raise HTTPException(status_code=400, detail="没有可保存的配置")
+    if price_keys.intersection(changed):
+        db.flush()
+        for quality in db.query(Quality).filter_by(enabled=True):
+            _validate_quality_price(db, quality)
     log_op(db, "settings_update", request=request, user=admin, detail={"keys": sorted(changed.keys())})
     db.commit()
     data = get_settings_map(db)
@@ -310,7 +324,7 @@ def public_quote(token: str, request: Request, db: Session = Depends(get_db)):
     """公开报价单：token 校验（恒时比较）。只下发客户价（price），不含写手价与倍率。"""
     rate_limit(request, "quote", client_ip(request), 30, 60)
     saved = get_setting(db, "quote_token") or ""
-    if not saved or not hmac.compare_digest(saved, token):
+    if not saved or not saved.isascii() or not token.isascii() or not hmac.compare_digest(saved, token):
         raise HTTPException(status_code=404, detail="报价单不存在或已失效")
     qualities = db.query(Quality).filter(Quality.enabled == True).order_by(Quality.sort).all()  # noqa: E712
     owner_base, agent_base = get_base_prices(db)
@@ -357,7 +371,7 @@ def update_quality(
         qc.color = _text(body.color, "颜色", 20).strip()
         changes["color"] = qc.color
     if body.multiplier is not None:
-        qc.multiplier = _number(body.multiplier, "倍率", minimum=0.01, maximum=100)
+        qc.multiplier = money(_number(body.multiplier, "倍率", minimum=0.01, maximum=100))
         changes["multiplier"] = float(qc.multiplier)
     if body.sort is not None:
         qc.sort = body.sort
@@ -369,24 +383,19 @@ def update_quality(
     fields = body.model_fields_set
     if "owner_price_override" in fields:
         qc.owner_price_override = (
-            _number(body.owner_price_override, "真实价", minimum=0, maximum=10_000_000)
+            money(_number(body.owner_price_override, "成交价", minimum=0, maximum=10_000_000))
             if body.owner_price_override is not None else None
         )
         changes["owner_price_override"] = qc.owner_price_override
     if "agent_price_override" in fields:
         qc.agent_price_override = (
-            _number(body.agent_price_override, "代理价", minimum=0, maximum=10_000_000)
+            money(_number(body.agent_price_override, "写手价", minimum=0, maximum=10_000_000))
             if body.agent_price_override is not None else None
         )
         changes["agent_price_override"] = qc.agent_price_override
     # 交叉校验：改价格相关字段时，真实价不得低于代理价（与下单口径一致，防止负毛利）
-    if {"owner_price_override", "agent_price_override", "multiplier"} & fields:
-        owner_price, agent_price, _ = compute_prices(db, qc)
-        if owner_price < agent_price:
-            raise HTTPException(
-                status_code=400,
-                detail=f"真实价（¥{owner_price}）不能低于代理价（¥{agent_price}），请调整自定义价或倍率",
-            )
+    if body.enabled or {"owner_price_override", "agent_price_override", "multiplier"} & fields:
+        _validate_quality_price(db, qc)
     log_op(db, "quality_update", request=request, user=admin, entity_type="quality", entity_id=qc.code, detail=changes)
     db.commit()
     owner_base, agent_base = get_base_prices(db)

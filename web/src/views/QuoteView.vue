@@ -10,7 +10,7 @@
           </div>
           <span class="q-updated">
             <Icon icon="ri:calendar-check-line" />
-            {{ data.updated_at }} 更新
+            报价日期 {{ data.updated_at }}
           </span>
         </header>
 
@@ -49,7 +49,7 @@
 
         <footer class="q-foot">
           <p>以上为统一报价基准，最终价格以沟通确认为准（复杂需求可能上浮）。</p>
-          <p>报价更新于 {{ data.updated_at }} · 如需下单请联系您的对接人</p>
+          <p>如需下单，请联系您的对接人。</p>
         </footer>
       </template>
 

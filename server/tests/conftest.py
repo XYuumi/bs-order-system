@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-import shutil
+import tempfile
 import sys
 from pathlib import Path
 
@@ -10,19 +10,25 @@ import pytest
 from helpers import ADMIN_PASSWORD, AGENT_PASSWORD, STAFF_PASSWORD, TEMP_PASSWORD
 
 # 必须在导入 app 之前固定测试库与安全配置。
-os.environ["DB_NAME"] = "bs_order_system_test"
+TEST_DB_NAME = "bs_order_system_test"
+os.environ["DB_NAME"] = TEST_DB_NAME
+os.environ["DEEPSEEK_API_KEY"] = ""
+os.environ["BACKUP_ENCRYPTION_KEY"] = ""
+os.environ["JWT_SECRET"] = os.urandom(32).hex()
 os.environ["REDIS_URL"] = ""
 os.environ["COOKIE_SECURE"] = "false"
 os.environ["AI_DAILY_QUOTA"] = "0"
 os.environ["TRUST_PROXY_HEADERS"] = "false"
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
-os.environ["UPLOAD_DIR"] = str(SERVER_DIR / "data" / "test-uploads")
-os.environ["BACKUP_DIR"] = str(SERVER_DIR / "backups-test")
+TEST_FILES = tempfile.TemporaryDirectory(prefix="bs-order-tests-")
+os.environ["UPLOAD_DIR"] = str(Path(TEST_FILES.name) / "uploads")
+os.environ["BACKUP_DIR"] = str(Path(TEST_FILES.name) / "backups")
 
 sys.path.insert(0, str(SERVER_DIR))
 
 from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import inspect, text  # noqa: E402
 
 from app.database import SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
@@ -50,7 +56,12 @@ PASSWORDS = {
 
 @pytest.fixture(scope="session", autouse=True)
 def database():
-    Base.metadata.drop_all(engine)
+    # 禁止以清库开始。测试库误配置、有历史残留或另一个测试会话正在使用时直接停止。
+    with engine.connect() as conn:
+        if conn.scalar(text("SELECT DATABASE()")) != TEST_DB_NAME:
+            pytest.exit("未连接指定测试库，拒绝运行", returncode=2)
+        if inspect(conn).get_table_names():
+            pytest.exit(f"{TEST_DB_NAME} 非空，请使用独立的空测试库", returncode=2)
     Base.metadata.create_all(engine)
     db = SessionLocal()
     try:
@@ -76,8 +87,11 @@ def database():
     finally:
         db.close()
     yield
-    # 清理测试库
-    Base.metadata.drop_all(engine)
+    # 只清理本次在空测试库中建立的模型表。
+    with engine.begin() as conn:
+        if conn.scalar(text("SELECT DATABASE()")) != TEST_DB_NAME:
+            pytest.exit("数据库发生变化，拒绝清理", returncode=2)
+        Base.metadata.drop_all(conn)
 
 
 @pytest.fixture(scope="session")
@@ -147,5 +161,4 @@ def _reset_rate_limits():
 @pytest.fixture(scope="session", autouse=True)
 def cleanup_uploads():
     yield
-    for folder in (SERVER_DIR / "data" / "test-uploads", SERVER_DIR / "backups-test"):
-        shutil.rmtree(folder, ignore_errors=True)
+    TEST_FILES.cleanup()

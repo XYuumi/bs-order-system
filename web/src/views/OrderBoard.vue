@@ -5,15 +5,15 @@
       <div class="bh-grid" aria-hidden="true" />
       <div class="bh-copy">
         <div class="bh-eyebrow"><span class="bh-dot" /> PRODUCTION BOARD · 生产看板</div>
-        <h1>让每一单，<em>按节奏流动。</em></h1>
-        <p>按状态分列查看生产进度，拖拽卡片即可推进；非法流转会被状态机拒绝。</p>
+        <h1>订单进度<em>看板</em></h1>
+        <p>{{ canDrag ? '按状态查看订单，拖动可操作的卡片更新进度。' : '按状态查看订单，点击卡片查看订单详情。' }}</p>
         <div class="bh-chips">
-          <span><Icon icon="ri:drag-move-2-line" />拖拽流转</span>
+          <span v-if="canDrag"><Icon icon="ri:drag-move-2-line" />拖拽流转</span>
           <span><Icon icon="ri:alarm-warning-line" />逾期预警</span>
-          <span><Icon icon="ri:shield-check-line" />角色只读</span>
+          <span><Icon icon="ri:money-cny-circle-line" />{{ ownerVisible ? '成交价' : '写手价' }}</span>
         </div>
         <div class="bh-actions">
-          <el-button type="primary" @click="router.push('/orders/create')"><Icon icon="ri:add-line" />新建订单</el-button>
+          <el-button v-if="auth.isAdmin || auth.isAgent" type="primary" @click="router.push('/orders/create')"><Icon icon="ri:add-line" />新建订单</el-button>
           <el-button :loading="loading" @click="loadBoard"><Icon icon="ri:refresh-line" />刷新看板</el-button>
         </div>
       </div>
@@ -41,7 +41,7 @@
           class="kb-search"
           placeholder="搜索单号 / 题目"
           clearable
-          @clear="loadBoard"
+          :maxlength="100"
         >
           <template #prefix><Icon icon="ri:search-line" /></template>
         </el-input>
@@ -56,8 +56,8 @@
           <el-switch
             v-model="showOwner"
             inline-prompt
-            active-text="真实价"
-            inactive-text="代理价"
+            active-text="成交价"
+            inactive-text="写手价"
           />
         </div>
         <span v-if="!canDrag" class="kb-readonly">
@@ -86,7 +86,7 @@
       </div>
     </div>
 
-    <div v-else class="kb-board">
+    <div v-else v-loading="moving" class="kb-board">
       <section
         v-for="c in columns"
         :id="'kb-col-' + c.key"
@@ -102,7 +102,7 @@
           <span class="kb-col-title">{{ c.label }}</span>
           <span class="kb-col-count" :title="colTitle(c)">{{ totals[c.key] ?? (lists[c.key] || []).length }}</span>
           <span v-if="truncated(c)" class="kb-col-more">前 {{ (lists[c.key] || []).length }}</span>
-          <span class="kb-col-amount">{{ amountText(c) }}</span>
+          <span class="kb-col-amount" :title="truncated(c) ? '仅合计本列已加载的订单' : '本列合计'">{{ amountText(c) }}</span>
           <span class="kb-col-line"><i :style="{ width: colPct(c) + '%', background: c.hex }" /></span>
         </header>
 
@@ -115,7 +115,8 @@
           <article
             v-for="o in lists[c.key] || []"
             :key="o.id"
-            class="kb-card"
+            class="kb-card" role="link" tabindex="0"
+            @keydown.enter.prevent="openOrder(o)"
             :class="{ dragging: draggingId === o.id, overdue: urgency(o).key === 'overdue' }"
             :draggable="canDrag && movable(o)"
             :style="{ '--card-tone': c.hex }"
@@ -263,11 +264,11 @@ const pulse = computed(() => [
   },
   {
     key: 'overdue', column: firstColumnByUrgency('overdue'), tone: 'danger', icon: 'ri:alarm-warning-line',
-    label: '已逾期', value: overdueCount.value, hint: '本列仅统计已加载卡片',
+    label: '已逾期', value: overdueCount.value, hint: '仅统计已加载订单',
   },
   {
     key: 'soon', column: firstColumnByUrgency('soon'), tone: 'warning', icon: 'ri:time-line',
-    label: '3 天内到期', value: soonCount.value, hint: '含今天到期',
+    label: '3 天内到期', value: soonCount.value, hint: '已加载订单，含今天',
   },
   {
     key: 'closed', column: 'closed', tone: 'success', icon: 'ri:checkbox-circle-line',
@@ -314,25 +315,31 @@ function canMove(from, to) {
   return (STAFF_FLOW[from] || []).includes(to)
 }
 // 只有当前角色还存在可拖入的列时才允许抓起卡片
+const moving = ref(false)
 function movable(o) {
+  if (loading.value || moving.value || error.value) return false
+  if (!auth.isAdmin && o.assignee && o.assignee.id !== auth.user?.id) return false
   return BOARD_COLUMNS.some((to) => canMove(o.status, to))
 }
 
-const ownerVisible = computed(() => showMoney.value && auth.isAdmin && showOwner.value)
+const ownerVisible = computed(() => auth.isAgent || (showMoney.value && auth.isAdmin && showOwner.value))
+
+function visiblePrice(o) {
+  const value = ownerVisible.value ? o.owner_price : o.agent_price
+  return value != null && Number.isFinite(Number(value)) ? Number(value) : null
+}
 
 function priceText(o) {
-  if (ownerVisible.value && o.owner_price != null) return '¥' + Number(o.owner_price).toLocaleString()
-  return '¥' + Number(o.agent_price || 0).toLocaleString()
+  const value = visiblePrice(o)
+  return value == null ? '—' : '¥' + value.toLocaleString()
 }
 
 function amountText(c) {
-  const rows = lists.value[c.key] || []
-  if (!rows.length) return ''
-  const sum = rows.reduce(
-    (acc, o) => acc + Number(ownerVisible.value && o.owner_price != null ? o.owner_price : o.agent_price || 0),
-    0
-  )
-  return '¥' + sum.toLocaleString()
+  const prices = (lists.value[c.key] || []).map(visiblePrice)
+  if (!prices.length) return ''
+  if (prices.includes(null)) return '—'
+  const cents = prices.reduce((sum, price) => sum + Math.round(price * 100), 0)
+  return (truncated(c) ? '已加载 ' : '') + '¥' + (cents / 100).toLocaleString()
 }
 
 // 列头计数用后端 total，与摘要条保持同一口径；本列只加载前 100 单
@@ -379,6 +386,8 @@ async function loadBoard() {
   } catch {
     if (my !== loadSeq) return
     // 拦截器只弹一次提示；这里保留页面级错误态，避免接口失败被误认成「没有订单」
+    lists.value = {}
+    totals.value = {}
     error.value = '看板数据加载失败，请检查网络后重试'
   } finally {
     if (my === loadSeq) {
@@ -397,7 +406,7 @@ watch(keyword, () => {
 onBeforeUnmount(() => clearTimeout(kwTimer))
 
 function onDragStart(o, e) {
-  if (!canDrag.value) return
+  if (!canDrag.value || !movable(o)) return
   draggingId.value = o.id
   dragFrom.value = o.status
   try {
@@ -443,27 +452,18 @@ async function onDrop(c) {
     )
     return
   }
-  // 乐观更新：先移动卡片，失败再回滚
-  const fromList = lists.value[from] || []
-  const idx = fromList.findIndex((o) => o.id === id)
-  if (idx < 0) return
-  const [card] = fromList.splice(idx, 1)
-  const backup = { ...card }
-  card.status = c.key
-  lists.value[c.key] = [card, ...(lists.value[c.key] || [])]
-  totals.value[from] = Math.max(0, (totals.value[from] || 1) - 1)
-  totals.value[c.key] = (totals.value[c.key] || 0) + 1
+  const card = lists.value[from]?.find((o) => o.id === id)
+  if (!card || !movable(card)) return
+  // 以后端提交结果为准，避免刷新或切换筛选时回滚到旧列表。
+  moving.value = true
   try {
     await http.post(`/orders/${encodeURIComponent(id)}/status`, { status: c.key })
     ElMessage.success(`已变更为「${c.label}」`)
   } catch {
-    // 回滚
-    lists.value[c.key] = (lists.value[c.key] || []).filter((o) => o.id !== id)
-    const restored = { ...backup }
-    fromList.splice(idx, 0, restored)
-    lists.value[from] = [...fromList]
-    totals.value[from] = (totals.value[from] || 0) + 1
-    totals.value[c.key] = Math.max(0, (totals.value[c.key] || 1) - 1)
+    // 拦截器提示失败。网络超时后仍需核对服务端实际状态。
+  } finally {
+    await loadBoard()
+    moving.value = false
   }
 }
 

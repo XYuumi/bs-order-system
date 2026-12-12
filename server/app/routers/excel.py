@@ -24,7 +24,7 @@ from ..services import excel_io
 from ..services.oplog import log_op
 from ..services.order_no import CUSTOM_NO_RE
 from ..services.order_svc import create_order, order_query
-from ..services.pricing import compute_prices, get_quality_by_code
+from ..services.pricing import get_quality_by_code
 
 logger = logging.getLogger(__name__)
 
@@ -42,12 +42,12 @@ MAX_CUSTOMER_SOURCE = 50
 MAX_CUSTOMER_NOTE = 2000
 
 
-async def _read_upload(file: UploadFile) -> bytes:
+def _read_upload(file: UploadFile) -> bytes:
     """读取上传文件：后缀、大小（10MB）与空文件校验。"""
     filename = (file.filename or "").strip()
     if filename and Path(filename).suffix.lower() != ".xlsx":
         raise HTTPException(status_code=400, detail="仅支持 .xlsx 文件，请用 Excel 另存为 .xlsx 后再上传")
-    data = await file.read(excel_io.MAX_UPLOAD_BYTES + 1)
+    data = file.file.read(excel_io.MAX_UPLOAD_BYTES + 1)
     if len(data) > excel_io.MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
@@ -111,7 +111,7 @@ def export_orders(
     if date_from and date_to and date_from > date_to:
         raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
 
-    q = order_query(db)
+    q = order_query(db, streaming=True)
     if status:
         q = q.filter(Order.status == status)
     if quality:
@@ -125,14 +125,14 @@ def export_orders(
         q = q.filter(Order.agent_user_id == agent_id)
     if date_from:
         q = q.filter(Order.created_at >= datetime.combine(date_from, time.min))
-    if date_to:
+    if date_to and date_to < date.max:
         q = q.filter(Order.created_at < datetime.combine(date_to + timedelta(days=1), time.min))
     if agent_username:
         agent = db.query(User).filter(User.username == agent_username.strip()).first()
         if not agent:
             raise HTTPException(status_code=400, detail=f"代理不存在：{agent_username}")
         q = q.filter(Order.agent_user_id == agent.id)
-    q = q.order_by(Order.created_at.desc())
+    q = q.order_by(Order.created_at.desc(), Order.id.desc()).limit(excel_io.MAX_EXPORT_ROWS + 1)
 
     include_owner = user.role == "admin"
     exported = {"count": 0, "truncated": False}
@@ -199,7 +199,7 @@ def _parse_order_row(
 
     agent_user: User | None = None
     agent_name = excel_io.clean_text(item.get("代理用户名"))
-    if agent_name:
+    if agent_name and agent_name != "自接":  # 订单导出中无代理使用该标识
         if agent_name not in agent_cache:
             agent_cache[agent_name] = (
                 db.query(User)
@@ -253,7 +253,7 @@ def _parse_order_row(
 
 
 @router.post("/orders/import")
-async def import_orders(
+def import_orders(
     request: Request,
     file: UploadFile = File(...),
     dry_run: int = Form(default=0),
@@ -262,7 +262,8 @@ async def import_orders(
     db: Session = Depends(get_db),
 ):
     """批量导入订单；dry_run=1 只校验并返回预览，不写库。"""
-    data = await _read_upload(file)
+    # openpyxl 及 SQLAlchemy 都是同步操作，将整次导入放在 FastAPI 工作线程中。
+    data = _read_upload(file)
     try:
         _, rows = excel_io.read_sheet(
             data,
@@ -277,6 +278,7 @@ async def import_orders(
     failed: list[dict[str, object]] = []
     preview: list[dict[str, object]] = []
     created_ids: list[str] = []
+    seen_order_nos: set[str] = set()
     valid = 0
 
     for row_no, item in rows:
@@ -284,7 +286,15 @@ async def import_orders(
             values = _parse_order_row(
                 db, item, allow_owner_price=allow_owner_price, agent_cache=agent_cache,
             )
+            if user.role != "admin":
+                values["order_no"] = None
             if dry_run:
+                # 不能直接调用 custom_order_no，会推进正式取号计数器。
+                order_no = values["order_no"]
+                if order_no:
+                    if order_no in seen_order_nos or db.get(Order, order_no) is not None:
+                        raise ValueError(f"编号已存在：{order_no}")
+                    seen_order_nos.add(order_no)
                 valid += 1
                 if len(preview) < excel_io.MAX_PREVIEW_ROWS:
                     preview.append({
@@ -314,7 +324,7 @@ async def import_orders(
                     db,
                     title=values["title"],
                     # “单号”列仅管理员导入生效（导入历史项目保留原编号）
-                    order_no=(values["order_no"] if user.role == "admin" else None),
+                    order_no=values["order_no"],
                     quality_code=values["quality"].code,
                     creator=user,
                     deadline=values["deadline"],
@@ -457,7 +467,7 @@ def _parse_customer_row(
 
 
 @router.post("/customers/import")
-async def import_customers(
+def import_customers(
     request: Request,
     file: UploadFile = File(...),
     dry_run: int = Form(default=0),
@@ -465,7 +475,7 @@ async def import_customers(
     db: Session = Depends(get_db),
 ):
     """批量导入客户；同一归属下同名的客户自动跳过并计入 failed。"""
-    data = await _read_upload(file)
+    data = _read_upload(file)
     try:
         _, rows = excel_io.read_sheet(
             data,

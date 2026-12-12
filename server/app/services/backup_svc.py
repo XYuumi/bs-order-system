@@ -17,6 +17,7 @@ import shutil
 import struct
 import tempfile
 import time
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -33,7 +34,10 @@ BACKUP_DIR = CONFIG_BACKUP_DIR
 FILE_PREFIX = "bs-backup"
 KEEP = 14
 
-STAMP_RE = re.compile(r"^\d{8}-\d{6}$")
+# 只管理系统生成的成品，保留旧版秒级命名。手工留存、发布前快照等不能参与自动轮转。
+BACKUP_NAME_RE = re.compile(
+    rf"{re.escape(FILE_PREFIX)}-[0-9]{{8}}-[0-9]{{6}}(?:_[0-9]{{6}}_[0-9a-f]{{8}})?\.json(?:\.enc)?"
+)
 SAFE_TABLE_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 
@@ -65,21 +69,22 @@ def _jsonable(value):
 
 
 def _safe_path(name: str) -> Path:
-    if not re.match(r"^[A-Za-z0-9_.\-]+$", name or ""):
+    if not BACKUP_NAME_RE.fullmatch(name or ""):
         raise ValueError("备份文件名非法")
     root = BACKUP_DIR.resolve()
-    target = (root / name).resolve()
-    if not target.is_relative_to(root):
+    target = root / name
+    if target.is_symlink() or target.resolve().parent != root:
         raise ValueError("备份路径越界")
     return target
 
 
-def _backup_files() -> list[Path]:
-    if not BACKUP_DIR.exists():
+def _backup_files(directory: Path | None = None) -> list[Path]:
+    root = (directory or BACKUP_DIR).resolve()
+    if not root.is_dir():
         return []
-    root = BACKUP_DIR.resolve()
     return sorted(
-        (p for p in BACKUP_DIR.glob(FILE_PREFIX + "-*") if p.is_file() and p.resolve().is_relative_to(root)),
+        (p for p in root.glob(FILE_PREFIX + "-*")
+         if BACKUP_NAME_RE.fullmatch(p.name) and not p.is_symlink() and p.is_file()),
         reverse=True,
     )
 
@@ -188,10 +193,11 @@ def _write_backup_json(db, tables, created_at: str, fp) -> int:
     return total
 
 
-def backup_now() -> dict:
-    """立即备份到 server/backups/，保留最近 KEEP 份，返回备份信息。"""
+def backup_now(*, rotate: bool = True) -> dict:
+    """立即备份，默认保留最近 KEEP 份。恢复前快照传 rotate=False，避免误删恢复源。"""
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    # 同一秒内可能同时有定时任务和手工快照；随机后缀避免多进程使用同一目标文件。
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S_%f") + "_" + uuid.uuid4().hex[:8]
     out = BACKUP_DIR / f"{FILE_PREFIX}-{stamp}.json.enc"
 
     meta = MetaData()
@@ -220,11 +226,13 @@ def backup_now() -> dict:
         finally:
             Path(enc_tmp).unlink(missing_ok=True)  # 成功改名后已不存在；出错时清掉半截密文
 
-    files = _backup_files()  # 新→旧排序；保留最新 KEEP 份，删除更旧的
     removed = 0
-    for old in files[KEEP:]:
-        old.unlink(missing_ok=True)
-        removed += 1
+    if rotate:
+        for old in _backup_files()[KEEP:]:
+            if old.name == out.name:  # 时钟回拨时也不能删除刚完成的备份
+                continue
+            old.unlink(missing_ok=True)
+            removed += 1
     return {"name": out.name, "size": out.stat().st_size, "rows": total_rows, "removed_old": removed,
             "encrypted": True, "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
 
@@ -252,25 +260,38 @@ def sync_backup(db, name: str) -> dict:
     from .webhook import send_text
 
     result: dict = {}
+    src = _safe_path(name)
+    if not src.is_file() or not src.stat().st_size:
+        raise ValueError("备份文件不存在或内容为空，未同步或通知")
     sync_dir = (get_setting(db, "backup_sync_dir") or "").strip()
     if sync_dir:
-        src = _safe_path(name)
-        if src.exists():
-            target_dir = Path(sync_dir)
-            target_dir.mkdir(parents=True, exist_ok=True)
-            target = target_dir / name
-            shutil.copy2(src, target)
-            result["synced_to"] = str(target)
-            olds = sorted(target_dir.glob(FILE_PREFIX + "-*"))
-            for old in olds[:-KEEP]:
+        target_dir = Path(sync_dir).resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / name
+        if target == src:
+            raise ValueError("备份同步目录不能与本机备份目录相同")
+        # 磁盘满或同步中断时，保留目标端原件，且不触发过期清理。
+        fd, tmp = tempfile.mkstemp(dir=target_dir, prefix=f".{name}.", suffix=".tmp")
+        os.close(fd)
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        result["synced_to"] = str(target)
+        for old in _backup_files(target_dir)[KEEP:]:
+            if old.name != name:
                 old.unlink(missing_ok=True)
 
     if (get_setting(db, "backup_notify_webhook") or "").strip().lower() in ("1", "true", "yes", "on"):
-        size_kb = _safe_path(name).stat().st_size / 1024 if _safe_path(name).exists() else 0
+        size_kb = src.stat().st_size / 1024
         try:
-            send_text(db, f"📦 数据备份完成：{name}（{size_kb:.1f} KB，已加密）"
-                      + (f"，已同步至 {result.get('synced_to')}" if result.get("synced_to") else ""))
-            result["notified"] = True
+            sent = send_text(db, f"📦 数据备份完成：{name}（{size_kb:.1f} KB，已加密）"
+                             + (f"，已同步至 {result['synced_to']}" if result.get("synced_to") else ""))
+            if sent:
+                result["notified"] = True
+            else:
+                result["notify_error"] = "Webhook 未配置或通知发送失败"
         except Exception as exc:  # noqa: BLE001 —— webhook 失败不阻塞
             result["notify_error"] = str(exc)[:200]
     return result

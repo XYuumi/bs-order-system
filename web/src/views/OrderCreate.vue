@@ -6,8 +6,8 @@
       <div class="hero-glow" aria-hidden="true" />
       <div class="hero-copy">
         <div class="hero-eyebrow"><span class="hero-dot" /> NEW ORDER · 订单创建</div>
-        <h1>把需求，变成一张<br /><em>可交付的订单。</em></h1>
-        <p>题目、规格、价格一次确定；提交后自动编号，并进入详情页继续补充需求书与交付物。</p>
+        <h1>新建<em>订单</em></h1>
+        <p>填写项目题目、选择品质并确认成交价。创建后可在详情页管理需求书和交付文件。</p>
         <div class="hero-chips">
           <span><Icon icon="ri:hashtag" />自动编号</span>
           <span><Icon icon="ri:sparkling-2-line" />AI 需求书</span>
@@ -80,13 +80,13 @@
               :maxlength="255"
               size="large"
               clearable
-              @input="resetDuplicateCheck"
+              @input="onTitleInput"
               @blur="checkDuplicate"
             />
           </el-form-item>
 
-          <!-- 单号默认按日期自动生成；只有工作人员（管理员 / 写手）可以手动指定，用于导入历史项目 -->
-          <el-form-item v-if="auth.isStaffView" label="订单编号">
+          <!-- 管理员导入历史项目时可指定原单号 -->
+          <el-form-item v-if="auth.isAdmin" label="订单编号">
             <el-input v-model="form.order_no" placeholder="留空按日期自动生成；导入历史项目可填原编号" :maxlength="16" clearable />
           </el-form-item>
 
@@ -269,9 +269,9 @@
           <div class="oc-sec-head">
             <div class="oc-sec-copy">
               <h3>品质与价格 <span class="req-mark">必选</span><span v-if="qualityDone" class="sec-done-tag"><Icon icon="ri:check-line" />已选择</span></h3>
-              <p>{{ auth.isAdmin ? '真实价可由管理员按本单调整' : '价格按品质倍率自动计算' }}</p>
+              <p>选择品质后，可用铅笔按钮调整本单成交价</p>
             </div>
-            <span v-if="auth.isAdmin" class="oc-head-hint">点铅笔调价</span>
+            <span v-if="editing" class="oc-head-hint">调价待确认</span>
           </div>
 
           <div v-loading="qualityLoading" class="quality-grid" role="radiogroup" aria-label="品质">
@@ -285,8 +285,8 @@
               :aria-checked="form.quality_code === q.code"
               :tabindex="editing === q.code ? -1 : 0"
               @click="selectQuality(q.code)"
-              @keydown.enter.prevent="selectQuality(q.code)"
-              @keydown.space.prevent="selectQuality(q.code)"
+              @keydown.enter.self.prevent="selectQuality(q.code)"
+              @keydown.space.self.prevent="selectQuality(q.code)"
             >
               <template v-if="editing === q.code">
                 <div class="q-head">
@@ -305,7 +305,7 @@
                       :precision="2"
                       size="large"
                       class="q-input"
-                      @keyup.enter="commitEdit(q)"
+                      @keyup.enter.exact="commitEdit(q)"
                     />
                   </div>
                   <div class="q-edit-ops">
@@ -346,9 +346,9 @@
             </div>
           </div>
 
-          <div v-if="auth.isAdmin && hasAnyEdit" class="custom-price-tip">
+          <div v-if="hasAnyEdit" class="custom-price-tip">
             <Icon icon="ri:information-line" class="cpt-icon" />
-            <span>已启用自定义价格：提交后仅覆盖本单真实价，代理仍按品质公式计价</span>
+            <span>自定义成交价仅对本单选中的品质生效</span>
             <el-button size="small" link type="primary" @click="clearAllEdits">全部恢复</el-button>
           </div>
         </section>
@@ -379,7 +379,7 @@
             </el-form-item>
             <el-form-item label="技术栈偏好（可选）">
               <el-autocomplete
-                v-model="form.tech_stack"
+                v-model="form.tech_stack" :maxlength="100"
                 :fetch-suggestions="suggestTech"
                 placeholder="留空将由 AI 按题目与需求智能选择"
                 clearable
@@ -388,8 +388,8 @@
             </el-form-item>
           </div>
 
-          <div v-if="auth.isStaffView" class="form-row">
-            <el-form-item label="来源代理（可选）">
+          <div class="form-row">
+            <el-form-item v-if="auth.isAdmin" label="来源代理（可选）">
               <el-select v-model="form.agent_username" placeholder="自接单（不选）" clearable filterable style="width: 100%">
                 <el-option v-for="a in agents" :key="a.username" :label="a.display_name || a.username" :value="a.username" />
               </el-select>
@@ -476,7 +476,7 @@
           <div class="sum-price-box">
             <template v-if="selectedQuality">
               <div class="sum-price-label">
-                {{ auth.isAdmin ? '本单真实价' : auth.isAgent ? '本单成交价' : '本单价格' }}
+                本单成交价
                 <span v-if="currentPriceIsEdited" class="sum-edited">已调价</span>
               </div>
               <div class="sum-price-line">
@@ -486,7 +486,7 @@
               </div>
               <div v-if="auth.isAdmin" class="sum-agent-price">写手价 ¥{{ formatMoney(selectedQuality.agent_price) }}</div>
               <div class="sum-note text-3">
-                {{ auth.isAdmin ? '按品质公式计算，可调整本单真实价' : '价格由品质与倍率自动计算' }}
+                {{ currentPriceIsEdited ? '已采用自定义成交价' : '价格已包含品质倍率' }}
               </div>
             </template>
             <div v-else class="sum-price-empty">
@@ -496,11 +496,11 @@
           </div>
 
           <div class="sum-actions">
-            <el-button type="primary" size="large" class="sum-submit" :loading="submitting" @click="submit">
-              {{ submitting ? '创建中…' : '创建订单' }}
+            <el-button type="primary" size="large" class="sum-submit" :disabled="!!submitBlock" :loading="submitting" @click="submit">
+              {{ submitting ? '创建中…' : submitBlock || '创建订单' }}
               <Icon v-if="!submitting" icon="ri:arrow-right-line" class="submit-ic" />
             </el-button>
-            <el-button size="large" class="sum-cancel" @click="router.back()">取消</el-button>
+            <el-button size="large" class="sum-cancel" :disabled="submitting" @click="router.back()">取消</el-button>
           </div>
           <p class="sum-foot text-3"><Icon icon="ri:lock-line" />提交后可在详情页继续补充资料</p>
           <div class="sum-shortcut"><kbd>Ctrl</kbd><span>+</span><kbd>Enter</kbd><span>快速创建</span></div>
@@ -511,12 +511,12 @@
     <!-- 移动端底部提交栏 -->
     <div class="oc-mobile-bar">
       <div class="mb-price">
-        <span>{{ selectedQuality ? (auth.isAdmin ? '真实价' : '代理价') : '未选择品质' }}</span>
+        <span>{{ selectedQuality ? '成交价' : '未选择品质' }}</span>
         <b v-if="selectedQuality">¥{{ formatMoney(currentPrice) }}</b>
         <b v-else>—</b>
       </div>
-      <el-button type="primary" :loading="submitting" :disabled="!form.quality_code" @click="submit">
-        创建订单
+      <el-button type="primary" :loading="submitting" :disabled="!!submitBlock || !form.quality_code" @click="submit">
+        {{ submitBlock || '创建订单' }}
       </el-button>
     </div>
   </div>
@@ -632,6 +632,12 @@ const rules = {
 }
 
 const selectedQuality = computed(() => qualities.value.find((q) => q.code === form.quality_code))
+const submitBlock = computed(() => {
+  if (editing.value) return '请先确认调价'
+  if (parsing.value) return '文档解析中…'
+  if (analyzing.value) return '题目分析中…'
+  return ''
+})
 const hasAnyEdit = computed(() => Object.values(priceEdits).some((v) => v != null))
 
 /* ---------- 完成度与步骤导航 ---------- */
@@ -700,7 +706,7 @@ const priceDecimals = computed(() => {
 
 const currentPriceIsEdited = computed(() => {
   const q = selectedQuality.value
-  return Boolean(q && auth.isAdmin && priceEdits[q.code] != null)
+  return Boolean(q && isEdited(q))
 })
 
 // 技术栈联想：按题目关键词向后端要建议，输入停顿 250ms 再请求；拿不到就退回本地固定列表
@@ -736,7 +742,7 @@ function priceText(q) {
 
 function priceNote(q) {
   if (isEdited(q)) return '已调价'
-  return auth.isAdmin ? '真实价' : auth.isAgent ? '成交价' : '代理价'
+  return auth.isAdmin || auth.isAgent ? '成交价' : '写手价'
 }
 
 function isEdited(q) {
@@ -764,12 +770,9 @@ function basePrice(q) {
 }
 
 async function startEdit(q) {
-  if (!auth.isAdmin && !auth.isAgent) return
-  if (editing.value && editing.value !== q.code) {
-    const current = qualities.value.find((x) => x.code === editing.value)
-    if (current) commitEdit(current)
-    if (editing.value) return
-  }
+  if ((!auth.isAdmin && !auth.isAgent) || submitting.value) return
+  if (editing.value) return ElMessage.warning('请先确认当前调价或恢复公式价')
+  form.quality_code = q.code
   editDraft.value = priceEdits[q.code] != null ? Number(priceEdits[q.code]) : basePrice(q)
   editing.value = q.code
   await nextTick()
@@ -778,10 +781,11 @@ async function startEdit(q) {
 
 function commitEdit(q) {
   const value = editDraft.value == null || editDraft.value === '' ? NaN : Number(editDraft.value)
-  if (!Number.isFinite(value) || value < 0) {
-    ElMessage.warning('请输入有效的价格')
+  if (!Number.isFinite(value) || value <= 0 || value > 1000000) {
+    ElMessage.warning('成交价须大于 0 且不超过 100 万元')
     return
   }
+  if (auth.isAdmin && value < Number(q.agent_price)) return ElMessage.warning('成交价不能低于写手价')
   if (value === basePrice(q)) delete priceEdits[q.code]
   else priceEdits[q.code] = value
   editing.value = ''
@@ -798,12 +802,9 @@ function clearAllEdits() {
 }
 
 function selectQuality(code) {
-  if (editing.value === code) return
-  // 切换品质前先把正在编辑的价格落定，避免草稿丢失
-  if (editing.value) {
-    const current = qualities.value.find((q) => q.code === editing.value)
-    if (current) commitEdit(current)
-    if (editing.value) return
+  if (editing.value || submitting.value) {
+    if (editing.value && editing.value !== code) ElMessage.warning('请先确认当前调价或恢复公式价')
+    return
   }
   form.quality_code = code
 }
@@ -815,8 +816,8 @@ function applySuggestedQuality() {
     ElMessage.warning('建议品质当前不可用，请手动选择')
     return
   }
+  if (editing.value) return ElMessage.warning('请先确认当前调价或恢复公式价')
   form.quality_code = code
-  editing.value = ''
   ElMessage.success(`已选择${qualityName(code)}`)
 }
 
@@ -853,6 +854,14 @@ async function runDuplicateCheck(title) {
 }
 
 /* ---------- AI 分析 ---------- */
+function onTitleInput() {
+  resetDuplicateCheck()
+  ++aiSeq
+  analyzing.value = false
+  analysis.value = null
+  aiError.value = ''
+}
+
 async function doAnalyze() {
   if (analyzing.value) return
   const title = form.title.trim()
@@ -860,6 +869,7 @@ async function doAnalyze() {
     ElMessage.warning('请先输入至少 2 个字的题目')
     return
   }
+  const previousType = form.project_type
   const seq = ++aiSeq
   analyzing.value = true
   analysis.value = null
@@ -872,7 +882,7 @@ async function doAnalyze() {
       return
     }
     analysis.value = data.analysis
-    if (PROJECT_TYPES.some((p) => p.value === data.analysis.project_type)) {
+    if (form.project_type === previousType && PROJECT_TYPES.some((p) => p.value === data.analysis.project_type)) {
       form.project_type = data.analysis.project_type
     }
     ElMessage.success('AI 分析完成')
@@ -897,7 +907,7 @@ async function onDrop(e) {
 }
 
 async function handleFile(file) {
-  if (!file || parsing.value) return
+  if (!file || parsing.value || submitting.value) return
   parsing.value = true
   try {
     const fd = new FormData()
@@ -933,6 +943,7 @@ function disabledDate(date) {
 async function submit() {
   // submitting 同时覆盖密码确认弹窗阶段：弹窗期间再次点击/快捷键不会叠开弹窗或重复建单
   if (submitting.value) return
+  if (submitBlock.value) return ElMessage.warning(submitBlock.value)
   submitting.value = true
   try {
     await _doSubmit()
@@ -947,7 +958,10 @@ async function _doSubmit() {
   } catch {
     return
   }
-  if (!form.quality_code) {
+  if (auth.isAdmin && form.order_no?.trim() && !/^[A-Za-z0-9_-]{2,16}$/.test(form.order_no.trim())) {
+    return ElMessage.warning('订单编号须为 2 至 16 位字母、数字、短横线或下划线')
+  }
+  if (!selectedQuality.value) {
     ElMessage.warning('请选择品质')
     return
   }
@@ -959,17 +973,17 @@ async function _doSubmit() {
   const override = (auth.isAdmin || auth.isAgent) && priceEdits[form.quality_code] != null
     ? Number(priceEdits[form.quality_code])
     : null
-  if (override != null && (!Number.isFinite(override) || override < 0)) {
+  if (override != null && (!Number.isFinite(override) || override <= 0)) {
     ElMessage.warning('自定义价格无效，请重新填写')
     return
   }
 
-  // 覆盖「真实价」才需要密码二次确认；代理调的是自己的成交价，不用确认
+  // 覆盖「成交价」才需要密码二次确认；代理调的是自己的成交价，不用确认
   let confirmPwd = null
   if (auth.isAdmin && override != null) {
     confirmPwd = await sensitiveConfirm({
       title: '自定义价格确认',
-      content: `本单真实价将覆盖为 ¥${override}，需要密码二次确认`,
+      content: `本单成交价将覆盖为 ¥${override}，需要密码二次确认`,
     })
     if (confirmPwd == null) return
   }
@@ -988,7 +1002,7 @@ async function _doSubmit() {
       source_apply_mode: sourceDoc.value ? (sourceRefGen.value ? 'reference' : 'direct') : null,
       requirement_notes: form.requirement_notes || null,
     }
-    if (auth.isStaffView && form.agent_username) payload.agent_username = form.agent_username
+    if (auth.isAdmin && form.agent_username) payload.agent_username = form.agent_username
     if (override != null) payload.owner_price = override
     const data = await http.post('/orders', payload, confirmPwd ? withConfirm(confirmPwd) : {})
     ElMessage.success(`订单 ${data.order.id} 创建成功`)
@@ -1011,7 +1025,7 @@ async function loadQualities() {
 }
 
 async function loadAgents() {
-  if (!auth.isStaffView) return
+  if (!auth.isAdmin) return
   try {
     const data = await http.get('/users')
     agents.value = (data.items || []).filter((x) => x.role === 'agent' && x.is_active)
@@ -1036,6 +1050,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onShortcut)
   if (dupTimer) clearTimeout(dupTimer)
+  clearTimeout(suggestTimer)
   dupSeq += 1
   aiSeq += 1
 })
@@ -1331,6 +1346,7 @@ onBeforeUnmount(() => {
   .cat-grid { grid-template-columns: 1fr; }
   .form-row { grid-template-columns: 1fr; }
   .form-row + .form-row { margin-top: 14px; }
+  .quality-card.editing { grid-column: 1 / -1; }
   .oc-head-hint { display: none; }
 }
 @media (max-width: 560px) {
@@ -1660,7 +1676,7 @@ html.light .oc-summary { box-shadow: 0 18px 38px rgba(16, 24, 40, 0.08); }
   .hero-steps { flex-direction: row; flex-wrap: wrap; gap: 8px 14px; }
   .oc-mobile-bar {
     display: flex; align-items: center; gap: 12px;
-    position: fixed; left: 14px; right: 14px; bottom: 14px; z-index: 45;
+    position: fixed; left: 14px; right: 14px; bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 45;
     padding: 9px 10px 9px 16px;
     border: 1px solid var(--border-2); border-radius: 16px;
     background: color-mix(in srgb, var(--card) 88%, transparent);
@@ -1671,7 +1687,7 @@ html.light .oc-summary { box-shadow: 0 18px 38px rgba(16, 24, 40, 0.08); }
   .mb-price span { font-size: 9.5px; color: var(--text-3); }
   .mb-price b { font-size: 18px; color: var(--text); font-variant-numeric: tabular-nums; }
   .oc-mobile-bar .el-button { min-width: 118px; height: 40px; }
-  .oc-page { padding-bottom: 88px; }
+  .oc-page { padding-bottom: calc(88px + env(safe-area-inset-bottom)); }
 }
 @media (max-width: 760px) {
   .oc-hero { padding: 22px 20px; border-radius: var(--radius); }
@@ -1700,7 +1716,7 @@ html.light .oc-summary { box-shadow: 0 18px 38px rgba(16, 24, 40, 0.08); }
   .sum-price { font-size: 28px; }
 }
 @media (max-width: 420px) {
-  .quality-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .quality-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .quality-card { padding: 12px; min-height: 100px; }
   .q-amount { font-size: 18px; }
   .q-agent { font-size: 9.5px; }
