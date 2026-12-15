@@ -8,7 +8,7 @@
 
 订单全生命周期 · 需求书智能生成 · 交付物管理 · 双价格体系 · 数据看板 · AI 参谋 · 代理开放 API
 
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/version-1.25.5-brightgreen.svg)](CHANGELOG.md) ![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg) ![Element Plus](https://img.shields.io/badge/Element%20Plus-2-409eff.svg) ![FastAPI](https://img.shields.io/badge/FastAPI-Python-009688.svg) ![MySQL 8](https://img.shields.io/badge/MySQL-8.0-4479a1.svg)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/version-1.25.6-brightgreen.svg)](CHANGELOG.md) ![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg) ![Element Plus](https://img.shields.io/badge/Element%20Plus-2-409eff.svg) ![FastAPI](https://img.shields.io/badge/FastAPI-Python-009688.svg) ![MySQL 8](https://img.shields.io/badge/MySQL-8.0-4479a1.svg)
 
 [功能特性](#功能特性) · [界面预览](#界面预览) · [快速开始](#快速开始) · [角色与权限](#角色与权限) · [文档](#更多文档) · [许可证](#许可证)
 
@@ -65,7 +65,7 @@
 3. 新增配置默认超时 600 秒、最大输出 16,384 tokens。按供应商的输出限制调整。需求书起草和修改使用这一上限，短摘要、测试请求等另有较小的任务上限。旧站点继续沿用原有 DeepSeek 配置和超时，保存新列表后以列表为准。
 4. 确认后用上下箭头排序，再点「保存 AI 配置」。列表至少保留一个启用项，建议配置两家以上并分别测试。最后一个启用项负责兜底。更改地址或协议须重填密钥。数据库与备份涉及密钥，应限制访问。
 
-**失败处理**　每次从首选开始。遇到超时、限流、上游错误、截断或九章结构与选型校验失败时，按顺序发送给下一家，跳过停用项。请只启用获准处理相应订单资料的供应商。全部失败时提示错误并保留已有需求书和技术栈，可手动选择纯模板。反向代理的等待时间需覆盖多次顺序请求及重试，详见[部署说明](docs/部署说明.md)。
+**失败处理**　每次从首选开始。遇到超时、限流、上游错误、截断或九章结构与选型校验失败时，按顺序发送给下一家，跳过停用项。请只启用获准处理相应订单资料的供应商。全部失败时提示错误并保留已有需求书和技术栈，可手动选择纯模板。一次 API 请求中，分段生成、内容重试和切换模型共享 2280 秒（38 分钟）的 AI 等待上限，单次调用还受供应商超时限制。建议反向代理读取超时设为 2400 秒，并核对上层网关限制，详见[部署说明](docs/部署说明.md)。
 
 ### 需求书技术选型
 

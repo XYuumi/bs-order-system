@@ -1,11 +1,13 @@
 """供应商配置、协议转换和降级，所有上游请求均由内存传输处理。"""
+import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from app.models import AiUsage, OperationLog, Setting
-from app.services import ai_providers
+from app.services import ai_providers, ai_timeout
 from app.services.ai_protocol import anthropic_payload
 from app.services.docgen import ai, build_template_doc
 from app.services.docgen.source_tech import source_technology
@@ -29,8 +31,8 @@ def isolate(db, monkeypatch):
 
 
 def transport(monkeypatch, handler):
-    client = httpx.Client
-    monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
 
 
 def save(client, rows):
@@ -220,3 +222,63 @@ def test_prompt_schema_is_valid_json():
     prompt = ai.SCHEMA_PROMPT.format(title="题目", tech="技术", tech_rule="", tech_guidance="", context_blocks="")
     schema = json.loads(prompt[prompt.index("{"):prompt.index("硬性要求")])
     assert set(schema["chapters"]) == set(ai.CHAPTER_ORDER)
+
+
+def test_deadline_cancels_slow_generation_and_preserves_draft(admin_client, monkeypatch, order_factory):
+    save(admin_client, [FIRST, LAST])
+    path = f"/api/orders/{order_factory('保留原稿')['id']}/requirement"
+    assert admin_client.post(path + "/generate", json={"mode": "template"}).status_code == 200
+    before = admin_client.get(path).json()
+    calls = []
+
+    async def slow(req):
+        calls.append(req.url.host)
+        try:
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            calls.append("cancelled")
+            raise
+        return httpx.Response(500)
+
+    transport(monkeypatch, slow)
+    monkeypatch.setattr(ai_timeout, "AI_BUDGET_SECONDS", 0.5)
+    result = admin_client.post(path + "/generate", json={"mode": "ai"})
+    assert result.status_code == 502 and "总时限" in result.text
+    assert calls == ["a.example", "cancelled"]
+    assert admin_client.get(path).json() == before
+
+
+def test_fallback_only_uses_remaining_time(admin_client, monkeypatch, order_factory):
+    save(admin_client, [FIRST, LAST])
+    oid = order_factory("时间测试")["id"]
+    now, limits = [0], []
+    monkeypatch.setattr(ai_timeout, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def respond(req):
+        limits.append(req.extensions["timeout"]["read"])
+        now[0] += 500
+        return httpx.Response(429)
+
+    transport(monkeypatch, respond)
+    monkeypatch.setattr(ai_timeout, "AI_BUDGET_SECONDS", 800)
+    result = admin_client.post(f"/api/orders/{oid}/requirement/generate", json={"mode": "ai"})
+    assert result.status_code == 502 and "总时限" in result.text
+    assert limits == [750, 300]
+    assert ai_timeout.check_budget() == 800
+
+
+def test_compatibility_retries_share_provider_timeout(monkeypatch):
+    calls = []
+
+    async def respond(req):
+        calls.append(req.url.host)
+        if len(calls) == 1:
+            return httpx.Response(400, text="temperature")
+        await asyncio.sleep(3)
+        return httpx.Response(200)
+
+    transport(monkeypatch, respond)
+    with ai_timeout.request_budget(), pytest.raises(httpx.TimeoutException):
+        ai_timeout.run_upstream(0.2, ai._send_completion, "https://a.example", {}, {"temperature": 1}, False)
+    assert calls == ["a.example", "a.example"]

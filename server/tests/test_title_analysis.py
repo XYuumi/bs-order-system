@@ -62,9 +62,9 @@ def test_title_analysis_rejects_invalid_suggestions(admin_client, monkeypatch, p
     '{"choices":[{"message":{"content":null}}]}',
 ])
 def test_title_analysis_rejects_bad_provider_response(admin_client, monkeypatch, body):
-    client_type = httpx.Client
+    client_type = httpx.AsyncClient
     transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
-    monkeypatch.setattr(ai.httpx, "Client", lambda **kwargs: client_type(transport=transport, **kwargs))
+    monkeypatch.setattr(ai.httpx, "AsyncClient", lambda **kwargs: client_type(transport=transport, **kwargs))
     monkeypatch.setattr(ai, "assert_safe_url", lambda url: None)
     monkeypatch.setattr(ai, "get_ai_config", lambda db: {
         "key": "test-key", "base_url": "https://example.test", "model": "test", "timeout": 1,

@@ -85,12 +85,12 @@ AI 参谋把 AI 从“写一段摘要”推进到接单交付流程：风险雷�
 
 ## 六、配置、配额与安全
 
-- 模型配置在「系统设置 → AI 中心」保存到数据库 settings：`deepseek_api_key/base_url/model/timeout`；`GET /api/settings` 只返回掩码。
+- 模型配置在「系统设置 → AI 中心」保存到数据库 settings 的 ai_providers，未迁移时沿用原 DeepSeek 配置；`GET /api/settings` 只返回掩码。
 - 默认模型 `deepseek-flash`；Key 不写入前端代码，不在接口响应中回显。
 - 每个动作独立限流：同一用户/IP 每分钟最多 6 次（`rate_limit("ai_ops_<动作>")`）。
 - 每日配额由 `AI_DAILY_QUOTA` 控制，`0` 表示不限制；每次调用写 `ai_usage`（scene、tokens、耗时、订单号、用户）。
 - 所有动作写操作日志（`ai_risk_brief` / `ai_requirement_review` / `ai_reply` / `ai_acceptance`）。
-- AI 超时由设置项控制（5–600 秒），前端请求超时为 120–180 秒。
+- 新增供应商默认等待 600 秒。一次 API 请求内的 AI 调用共用 2280 秒，实际每次等待取配置值与剩余时间的较小值。前端 AI 请求不设固定超时，反向代理建议配置 2400 秒读取超时。
 - 空风险简报、无需求书、非法场景/语气等校验在调用模型前完成。
 
 ## 七、测试与故障排查

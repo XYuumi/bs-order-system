@@ -17,7 +17,7 @@
         </div>
         <div class="meta">{{ p.protocol === 'openai' ? 'OpenAI' : 'Anthropic' }} · {{ p.model }}</div>
       </div>
-      <div class="limits">{{ p.timeout }} 秒 · {{ p.max_tokens.toLocaleString() }} tokens</div>
+      <div class="limits">{{ Math.min(p.timeout, budgetSeconds) }} 秒{{ p.timeout > budgetSeconds ? "（已封顶）" : "" }} · {{ p.max_tokens.toLocaleString() }} tokens</div>
       <div class="actions">
         <el-switch v-model="p.enabled" :aria-label="'启用 ' + p.name" :disabled="p.enabled && active.length === 1" />
         <el-button-group>
@@ -32,6 +32,10 @@
         </el-popconfirm>
       </div>
     </div>
+    <p class="settings-section-desc">
+      每次生成最多等待 AI {{ budgetSeconds / 60 }} 分钟，重试、分段和备用模型共用这段时间。超时后保留原稿。
+      <strong v-if="active.length > 1 && active.reduce((sum, p) => sum + p.timeout, 0) > budgetSeconds">按当前设置，排在后面的模型可能来不及调用。</strong>
+    </p>
     <div v-if="active.length < 2" class="hint">
       <Icon icon="ri:information-line" />
       {{ active.length ? '当前只有一家启用，建议再添加一家作为兜底。' : '尚未设置模型。请先添加一家支持 OpenAI 或 Anthropic 协议的供应商。' }}
@@ -67,7 +71,7 @@
         <div class="pair">
           <el-form-item label="超时（秒）">
             <el-input-number v-model="draft.timeout" :min="1" :max="86400" :precision="0" controls-position="right" />
-            <small>推荐 600 秒</small>
+            <small>推荐 600 秒，单次最多 {{ budgetSeconds }} 秒</small>
           </el-form-item>
           <el-form-item label="最大输出 Tokens">
             <el-input-number v-model="draft.max_tokens" :min="1" :max="2147483647" :precision="0" controls-position="right" />
@@ -95,6 +99,7 @@ import { ElMessage } from 'element-plus'
 import http from '../../api'
 
 const rows = defineModel({ type: Array, required: true })
+const budgetSeconds = 2280 // 与服务端 ai_timeout.AI_BUDGET_SECONDS 一致
 const active = computed(() => rows.value.filter(p => p.enabled))
 const defaults = { openai: 'https://api.openai.com/v1', anthropic: 'https://api.anthropic.com/v1' }
 const opened = ref(false)
