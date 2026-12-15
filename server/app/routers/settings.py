@@ -7,6 +7,7 @@ import secrets
 from datetime import datetime
 from pathlib import Path
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
@@ -15,6 +16,7 @@ from ..deps import get_current_user, require_admin, require_password_confirm
 from ..models import Quality, User
 from ..ratelimit import client_ip, rate_limit
 from ..schemas import QualityUpdateIn
+from ..services.ai_providers import providers, public_providers, resolve_provider, save_providers
 from ..services.pricing import compute_prices, get_base_prices, money, quality_view
 from ..services.settings_svc import SECRET_KEYS, get_setting, get_settings_map, set_setting
 from ..services.oplog import log_op
@@ -52,6 +54,7 @@ def get_settings(admin: User = Depends(require_admin), db: Session = Depends(get
     key = data.get("deepseek_api_key", "")
     data["deepseek_api_key"] = MASK if key else ""
     data["deepseek_key_set"] = bool(key)
+    data["ai_providers"] = public_providers(db)
     return {"settings": data}
 
 
@@ -96,7 +99,13 @@ def update_settings(
 
     changed = {}
     for k, v in body.items():
-        if k in SECRET_KEYS:
+        if k == "ai_providers":
+            try:
+                save_providers(db, v)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            changed[k] = MASK
+        elif k in SECRET_KEYS:
             # 提交掩码 = 前端表示「未修改」，跳过；显式提交空串 = 清空该密钥（原先无法清空）。
             if v == MASK:
                 continue
@@ -168,9 +177,31 @@ def update_settings(
             _validate_quality_price(db, quality)
     log_op(db, "settings_update", request=request, user=admin, detail={"keys": sorted(changed.keys())})
     db.commit()
-    data = get_settings_map(db)
-    data["deepseek_api_key"] = MASK if data.get("deepseek_api_key") else ""
-    return {"settings": data}
+    return get_settings(admin, db)
+
+
+@router.post("/settings/ai-providers/{action}")
+def probe_provider(action: str, body: dict, request: Request, admin: User = Depends(require_admin),
+                   db: Session = Depends(get_db)):
+    from ..services.docgen.ai import AIGenerationError, list_models, test_provider
+
+    if action not in ("models", "test"):
+        raise HTTPException(status_code=404, detail="未知操作")
+    rate_limit(request, "ai_probe", f"{admin.id}:{client_ip(request)}", limit=20, window_seconds=60)
+    try:
+        cfg = resolve_provider(body, {p["id"]: p for p in providers(db)}, listing=action == "models")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        if action == "models":
+            return {"models": list_models(cfg)}
+        test_provider(db, cfg, admin.id)
+        db.commit()
+        return {"ok": True, "model": cfg["model"]}
+    except AIGenerationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise HTTPException(status_code=502, detail="读取模型列表失败，请检查连接或手动输入模型 ID") from exc
 
 
 @router.get("/settings/dash-layout")

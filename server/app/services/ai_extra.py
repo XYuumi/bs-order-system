@@ -7,19 +7,17 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from typing import Any
 
-import httpx
 from sqlalchemy.orm import Session
 
 from ..schemas import PROJECT_TYPES
-from ..urlguard import assert_safe_url
 from .settings_svc import get_setting
-from .docgen.ai import get_ai_config
+from .docgen.ai import AIGenerationError, deepseek_chat
+from .docgen.tech_prompt import tech_guidance
 
 
-class AIError(Exception):
+class AIError(AIGenerationError):
     pass
 
 
@@ -52,55 +50,12 @@ def skill_prompt(db: Session, key: str, default: str) -> str:
 def _chat(db: Session, system: str, user: str, max_tokens: int = 512,
           scene: str = "chat", order_id: str | None = None,
           user_id: int | None = None) -> str:
-    cfg = get_ai_config(db)
-    key = cfg["key"]
-    if not key:
-        raise AIError("未配置 DeepSeek API Key")
-    base_url = cfg["base_url"]
-    model = cfg["model"]
-    timeout = cfg["timeout"]
-
-    url = base_url + "/chat/completions"
     try:
-        assert_safe_url(url)
-    except ValueError as exc:
-        raise AIError(f"接口地址不安全: {exc}") from exc
-
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        "temperature": 0.3,
-        "max_tokens": max_tokens,
-    }
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            t0 = time.monotonic()
-            resp = client.post(url, json=payload, headers=headers)
-            cost_ms = int((time.monotonic() - t0) * 1000)
-    except httpx.HTTPError as exc:
-        raise AIError(f"调用失败: {exc}") from exc
-    if resp.status_code != 200:
-        raise AIError(f"返回 {resp.status_code}: {resp.text[:200]}")
-
-    # Token 用量记账（失败静默）
-    try:
-        from .docgen.ai import log_ai_usage
-
-        log_ai_usage(db, scene, model, resp.json(), cost_ms, user_id=user_id, order_id=order_id)
-    except Exception:  # noqa: BLE001
-        pass
-
-    try:
-        content = resp.json()["choices"][0]["message"]["content"]
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
-        raise AIError("响应解析失败") from exc
-    if not isinstance(content, str):
-        raise AIError("响应内容必须是文本")
-    return content
+        return deepseek_chat(db, system, user, max_tokens=max_tokens, temperature=0.3,
+                             scene=scene, order_id=order_id, user_id=user_id,
+                             validate=_parse_title if scene == "title" else None)
+    except AIGenerationError as exc:
+        raise AIError(str(exc)) from exc
 
 
 def analyze_title(db: Session, title: str, user_id: int | None = None) -> dict[str, Any]:
@@ -126,10 +81,15 @@ def analyze_title(db: Session, title: str, user_id: int | None = None) -> dict[s
 - 只要论文不要程序（纯理论/法律/会计/文学） → thesis
 - 要程序不要论文 → program
 - 毕业设计最常见的"论文+系统开发" → thesis_program
-- 推荐技术栈必须与题目匹配：题目含 Python/爬虫/数据分析 → Python 系（如 Requests/Scrapy+pandas+Flask/ECharts 或 Django）；
-  题目含 SpringBoot/Java → Java 系；题目含微信小程序 → 小程序+后端；禁止推荐与题目冲突的技术栈"""
+- 纯理论论文无程序需求时 suggested_tech 留空。
+{tech_guidance(title)}
+只在 suggested_tech 给出与题目对应的简短组合，不列多个备选方案。"""
 
-    clean = _chat(db, system, user, scene="title", user_id=user_id).strip()
+    return _parse_title(_chat(db, system, user, scene="title", user_id=user_id))
+
+
+def _parse_title(text: str) -> dict[str, Any]:
+    clean = text.strip()
     fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", clean, re.IGNORECASE | re.DOTALL)
     if fenced:
         clean = fenced.group(1)

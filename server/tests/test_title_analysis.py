@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from app.services import ai_extra
+from app.services.docgen import ai
 
 TITLE = "基于 Spring Boot 的预约系统设计与实现"
 ANALYSIS = {
@@ -63,9 +64,9 @@ def test_title_analysis_rejects_invalid_suggestions(admin_client, monkeypatch, p
 def test_title_analysis_rejects_bad_provider_response(admin_client, monkeypatch, body):
     client_type = httpx.Client
     transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
-    monkeypatch.setattr(ai_extra.httpx, "Client", lambda **kwargs: client_type(transport=transport, **kwargs))
-    monkeypatch.setattr(ai_extra, "assert_safe_url", lambda url: None)
-    monkeypatch.setattr(ai_extra, "get_ai_config", lambda db: {
+    monkeypatch.setattr(ai.httpx, "Client", lambda **kwargs: client_type(transport=transport, **kwargs))
+    monkeypatch.setattr(ai, "assert_safe_url", lambda url: None)
+    monkeypatch.setattr(ai, "get_ai_config", lambda db: {
         "key": "test-key", "base_url": "https://example.test", "model": "test", "timeout": 1,
     })
 

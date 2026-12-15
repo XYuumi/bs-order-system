@@ -499,7 +499,7 @@ async function applyAiRevise() {
     const data = await http.post(
       `/orders/${orderId.value}/requirement/ai-revise`,
       { instruction: text, document: doc.value },
-      { timeout: 300000 },
+      { timeout: 0 },
     )
     if (seq !== docSeq) return
     doc.value = data.document

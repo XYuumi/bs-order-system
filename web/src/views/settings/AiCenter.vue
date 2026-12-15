@@ -14,13 +14,13 @@
           <div class="ai-hero-main">
             <div class="ai-eyebrow"><span class="ai-live-dot" /> AI CONTROL ROOM · 智能中枢</div>
             <h2>模型、知识、用量，<em>一处掌控。</em></h2>
-            <p>配置 DeepSeek 连接，管理 Bot 知识库与工具边界，追踪每一次 AI 调用的成本。</p>
+            <p>配置供应商和备用模型，管理 Bot 知识库与工具边界，追踪每一次 AI 调用的成本。</p>
             <div class="ai-hero-actions">
               <span class="ai-state-pill" :class="keySet ? 'ok' : 'off'">
                 <Icon :icon="keySet ? 'ri:checkbox-circle-fill' : 'ri:error-warning-line'" />
-                {{ keySet ? 'AI 已就绪' : '未配置 API Key' }}
+                {{ keySet ? 'AI 已配置' : '未配置 API Key' }}
               </span>
-              <span class="ai-model-pill"><Icon icon="ri:cpu-line" />{{ form.deepseek_model }}</span>
+              <span class="ai-model-pill"><Icon icon="ri:cpu-line" />{{ primaryModel || '未选择模型' }}</span>
               <button type="button" class="ai-link-btn" @click="active = 'usage'">
                 <Icon icon="ri:pulse-line" />查看用量
               </button>
@@ -55,124 +55,17 @@
               </span>
             </template>
 
-            <el-form label-position="top" class="model-workspace" @submit.prevent>
-              <section class="ai-panel model-panel">
-                <div class="settings-section-head">
-                  <div>
-                    <div class="settings-section-title">模型选择</div>
-                    <p class="settings-section-desc">需求书 / 摘要 / 周报 / AI 助手共用此模型</p>
-                  </div>
-                  <span class="zone-chip"><Icon icon="ri:flashlight-line" />DeepSeek · OpenAI 兼容</span>
-                </div>
-                <div class="model-cards">
-                  <div
-                    v-for="m in modelOptions"
-                    :key="m.value"
-                    class="model-card"
-                    :class="{ active: form.deepseek_model === m.value }"
-                    role="button"
-                    @click="form.deepseek_model = m.value"
-                  >
-                    <div class="mc-top">
-                      <span class="mc-icon-box"><Icon :icon="m.icon" class="mc-icon" /></span>
-                      <div class="mc-body">
-                        <div class="mc-head">
-                          <span class="mc-name mono">{{ m.value }}</span>
-                          <span v-if="m.badge" class="mc-badge">{{ m.badge }}</span>
-                        </div>
-                        <div class="mc-desc">{{ m.desc }}</div>
-                      </div>
-                      <Icon v-if="form.deepseek_model === m.value" icon="ri:checkbox-circle-fill" class="mc-check" />
-                    </div>
-                    <div class="mc-tags">
-                      <span v-for="tag in m.tags" :key="tag">{{ tag }}</span>
-                    </div>
-                    <div class="mc-foot">
-                      <span class="mc-latency"><Icon icon="ri:speed-line" />{{ m.latency }}</span>
-                      <span v-if="form.deepseek_model === m.value" class="mc-active">当前使用</span>
-                    </div>
-                  </div>
-                </div>
-                <div class="model-note">
-                  <Icon icon="ri:information-line" />
-                  切换模型只影响后续请求；已生成的需求书与历史摘要不会重新生成。
-                </div>
-              </section>
-
-              <div class="model-side">
-                <section class="ai-panel connection-panel">
-                  <div class="settings-section-head">
-                    <div>
-                      <div class="settings-section-title">连接与密钥</div>
-                      <p class="settings-section-desc">密钥仅保存在服务端，读取时始终脱敏</p>
-                    </div>
-                    <span class="zone-chip" :class="{ ok: keySet }">
-                      <Icon :icon="keySet ? 'ri:lock-2-line' : 'ri:lock-unlock-line'" />
-                      {{ keySet ? '已配置' : '未配置' }}
-                    </span>
-                  </div>
-                  <el-form-item label="API Key">
-                    <el-input
-                      v-model="form.deepseek_api_key"
-                      type="password"
-                      show-password
-                      :placeholder="keySet ? '已配置（留空表示不修改）' : 'sk-... 填入后即可使用 AI 生成'"
-                    />
-                  </el-form-item>
-                  <el-form-item label="接口地址">
-                    <el-input v-model="form.deepseek_base_url" placeholder="https://api.deepseek.com">
-                      <template #prefix><Icon icon="ri:link" /></template>
-                    </el-input>
-                  </el-form-item>
-                  <div class="connection-state" :class="{ ok: keySet }">
-                    <span class="cs-dot" />
-                    {{ keySet ? '密钥已保存，AI 功能可用' : '尚未配置密钥，可手动选择纯模板生成' }}
-                  </div>
-                </section>
-
-                <section class="ai-panel param-panel">
-                  <div class="settings-section-head">
-                    <div>
-                      <div class="settings-section-title">生成参数</div>
-                      <p class="settings-section-desc">控制超时与成本估算</p>
-                    </div>
-                  </div>
-                  <div class="param-grid">
-                    <el-form-item label="超时（秒）">
-                      <el-input-number
-                        v-model="form.deepseek_timeout"
-                        :min="30"
-                        :max="600"
-                        :step="30"
-                        controls-position="right"
-                        style="width: 100%"
-                      />
-                    </el-form-item>
-                    <el-form-item label="单价（元 / 1K tokens）">
-                      <el-input-number
-                        v-model="form.ai_price_per_1k"
-                        :min="0"
-                        :max="1000"
-                        :step="0.001"
-                        :precision="4"
-                        controls-position="right"
-                        style="width: 100%"
-                      />
-                    </el-form-item>
-                  </div>
-                  <div class="param-presets">
-                    <span>常用超时</span>
-                    <button v-for="v in [60, 180, 300]" :key="v" type="button" :class="{ active: form.deepseek_timeout === v }" @click="form.deepseek_timeout = v">{{ v }}s</button>
-                  </div>
-                  <div class="settings-hint">单价用于 Token 统计页的成本估算，不影响实际计费。</div>
-                </section>
+            <div v-loading="savingKey === 'ai'" class="model-workspace">
+              <AiProviders v-model="providers" class="ai-panel" />
+              <div class="price-line">
+                <span>用量估算单价（元 / 1K tokens）</span>
+                <el-input-number v-model="form.ai_price_per_1k" :min="0" :max="1000" :step="0.001" :precision="4" controls-position="right" />
               </div>
-
               <div class="model-savebar">
-                <span><Icon icon="ri:save-3-line" />保存后新请求立即使用最新配置</span>
-                <el-button type="primary" :loading="savingKey === 'ai'" @click="saveSettings('ai')">保存 AI 配置</el-button>
+                <span><Icon icon="ri:save-3-line" />配置和优先级保存后对新请求生效</span>
+                <el-button type="primary" :loading="savingKey === 'ai'" @click="saveSettings">保存 AI 配置</el-button>
               </div>
-            </el-form>
+            </div>
           </el-tab-pane>
 
           <!-- ===== 区域 2：权限与工具 ===== -->
@@ -575,6 +468,7 @@ import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { ElMessage } from 'element-plus'
 import http from '../../api'
+import AiProviders from './AiProviders.vue'
 import ChartBox from '../../components/ChartBox.vue'
 import StatCard from '../../components/StatCard.vue'
 import DataTableToolbar from '../../components/ui/DataTableToolbar.vue'
@@ -614,24 +508,16 @@ function clearKnowledge() {
   ElMessage.info('已清空自定义知识库，点击「保存知识库」后生效')
 }
 
-const modelOptions = [
-  {
-    value: 'deepseek-flash', icon: 'ri:flashlight-line', badge: '推荐',
-    desc: '快且便宜，生成大文档首选', latency: '低延迟 · 低成本',
-    tags: ['大文档生成', '批量摘要', '日常对话'],
-  },
-  {
-    value: 'deepseek-v4-pro', icon: 'ri:rocket-line', badge: '',
-    desc: '更强更贵，复杂需求更稳', latency: '高精度 · 高成本',
-    tags: ['复杂需求', '长链推理', '质量优先'],
-  },
-]
+const providers = ref([])
+const primaryModel = ref('')
+
+function setProviders(rows = []) {
+  providers.value = rows.map(p => ({ ...p, savedUrl: p.base_url, savedProtocol: p.protocol }))
+  primaryModel.value = rows.find(p => p.enabled && p.key_set)?.model || ''
+  keySet.value = !!primaryModel.value
+}
 
 const form = reactive({
-  deepseek_api_key: '',
-  deepseek_base_url: 'https://api.deepseek.com',
-  deepseek_model: 'deepseek-flash',
-  deepseek_timeout: 180,
   ai_price_per_1k: 0,
   bot_knowledge: '',
   bot_system_prompt: '',
@@ -925,12 +811,8 @@ async function load() {
   try {
     const s = await http.get('/settings')
     const st = s.settings
-    keySet.value = !!st.deepseek_key_set
+    setProviders(st.ai_providers)
     Object.assign(form, {
-      deepseek_api_key: '',
-      deepseek_base_url: st.deepseek_base_url,
-      deepseek_model: st.deepseek_model,
-      deepseek_timeout: Number(st.deepseek_timeout),
       ai_price_per_1k: Number(st.ai_price_per_1k || 0),
       bot_knowledge: st.bot_knowledge || '',
       bot_system_prompt: st.bot_system_prompt || '',
@@ -971,23 +853,16 @@ async function loadUsage() {
 }
 watch(usageDays, loadUsage)
 
-async function saveSettings(which) {
-  savingKey.value = which
+async function saveSettings() {
+  savingKey.value = 'ai'
   try {
-    const payload = {
-      deepseek_base_url: form.deepseek_base_url,
-      deepseek_model: form.deepseek_model,
-      deepseek_timeout: String(form.deepseek_timeout),
-      ai_price_per_1k: String(form.ai_price_per_1k ?? 0),
-    }
-    if (form.deepseek_api_key) payload.deepseek_api_key = form.deepseek_api_key
+    const payload = { ai_price_per_1k: String(form.ai_price_per_1k ?? 0) }
+    if (providers.value.length) payload.ai_providers = providers.value
     const s = await http.put('/settings', payload)
-    keySet.value = !!s.settings.deepseek_key_set
-    form.deepseek_api_key = ''
+    setProviders(s.settings.ai_providers)
     ElMessage.success('已保存')
-  } finally {
-    savingKey.value = ''
-  }
+  } catch { /* 请求拦截器统一提示 */ }
+  finally { savingKey.value = '' }
 }
 
 async function saveKnowledge() {
@@ -1442,76 +1317,8 @@ html.light .ahm-item b { color: var(--text); }
   gap: 14px;
   min-width: 0;
 }
-.model-workspace .model-panel { width: 100%; }
-.model-side {
-  display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
-  gap: 14px;
-  align-items: stretch;
-  min-width: 0;
-}
-.model-workspace .model-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.model-workspace .model-card {
-  display: block;
-  flex: none;
-  padding: 13px 14px;
-  border-radius: 12px;
-  background: var(--card-2);
-  border-color: var(--border);
-}
-.model-workspace .model-card:hover { transform: translateY(-1px); }
-.model-workspace .model-card.active { background: var(--brand-weak); border-color: var(--brand); box-shadow: 0 8px 26px rgba(93, 135, 255, 0.1); }
-.mc-top { display: flex; align-items: flex-start; gap: 10px; }
-.mc-icon-box {
-  width: 34px; height: 34px; flex-shrink: 0; border-radius: 9px;
-  display: inline-flex; align-items: center; justify-content: center;
-  background: var(--card); border: 1px solid var(--border); color: var(--text-3);
-}
-.model-card.active .mc-icon-box { background: var(--brand); border-color: var(--brand); color: #fff; }
-.model-workspace .mc-icon { font-size: 17px; }
-.model-workspace .mc-body { flex: 1; min-width: 0; }
-.model-workspace .mc-name { font-size: 12.5px; }
-.model-workspace .mc-desc { margin-top: 3px; font-size: 11px; line-height: 1.5; }
-.model-workspace .mc-check { font-size: 16px; color: var(--brand); margin-top: 2px; }
-.mc-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 11px; }
-.mc-tags span {
-  padding: 1px 6px; border-radius: 5px;
-  background: var(--card); border: 1px solid var(--border);
-  color: var(--text-3); font-size: 9px;
-}
-.model-card.active .mc-tags span { background: var(--brand-weak); border-color: var(--brand-weak-2); color: var(--brand); }
-.mc-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--border);
-  font-size: 9.5px; color: var(--text-3);
-}
-.mc-latency { display: inline-flex; align-items: center; gap: 3px; }
-.mc-latency .iconify { font-size: 11px; }
-.mc-active { color: var(--brand); font-weight: 600; }
-.model-note {
-  display: flex; align-items: flex-start; gap: 5px; margin-top: 12px;
-  font-size: 10.5px; line-height: 1.55; color: var(--text-3);
-}
-.model-note .iconify { color: var(--brand); font-size: 12px; margin-top: 1px; flex-shrink: 0; }
-.connection-panel, .param-panel { display: flex; flex-direction: column; background: var(--card-2); }
-.connection-panel .settings-section-head, .param-panel .settings-section-head { margin-bottom: 12px; }
-.param-panel .settings-hint { margin-top: auto; padding-top: 12px; }
-.connection-state {
-  display: flex; align-items: center; gap: 5px;
-  margin-top: auto; padding: 7px 9px; border-radius: 7px;
-  background: var(--warning-weak); color: var(--warning); font-size: 10.5px;
-}
-.connection-state.ok { background: var(--success-weak); color: var(--success); }
-.cs-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
-.param-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
-.param-presets { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 2px; }
-.param-presets > span { font-size: 10px; color: var(--text-3); margin-right: 1px; }
-.param-presets button {
-  padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px;
-  background: var(--card); color: var(--text-3); font-size: 9.5px; cursor: pointer;
-  transition: all 0.15s;
-}
-.param-presets button:hover, .param-presets button.active { border-color: var(--brand); color: var(--brand); background: var(--brand-weak); }
+.price-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
+.ai-model-pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .model-savebar {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   padding: 10px 13px; border: 1px solid var(--border); border-radius: 11px;
@@ -1714,18 +1521,15 @@ html.light .ahm-item b { color: var(--text); }
 .skills-panel .sk-foot { padding-top: 8px; }
 
 @media (max-width: 1200px) {
-  .model-side { grid-template-columns: 1fr; }
   .knowledge-grid { grid-template-columns: 1fr; }
   .knowledge-area :deep(.el-textarea__inner),
   .prompt-area :deep(.el-textarea__inner) { min-height: 190px; }
 }
 @media (max-width: 900px) {
-  .model-workspace .model-cards { grid-template-columns: 1fr; }
   .skills-panel .skill-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
   .ai-panel { padding: 14px; }
-  .param-grid { grid-template-columns: 1fr; }
   .perm-panel .settings-head-actions { width: 100%; }
   .perm-panel .settings-head-actions .el-button { width: 100%; }
   .model-savebar { align-items: flex-start; flex-direction: column; }

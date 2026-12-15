@@ -6,13 +6,13 @@ from dataclasses import dataclass
 
 from .importer import _parse_md_table, _split_md_row, iter_blocks, scan_chapters
 from .parse import system_document
-from .template import _BACKENDS, _DATABASES, _FRONTENDS, _LANGUAGES, _tech_matches, selection_conflict
+from .template import _BACKENDS, _DATABASES, _FRONTENDS, _LANGUAGES, _SPRING_FAMILY, _tech_matches, selection_conflict
 
 _NAMES = {
-    "后端": r"Spring\s*MVC|" + "|".join(_BACKENDS.values()) + r"|Laravel|ASP\.NET(?:\s+Core)?|Ruby\s+on\s+Rails",
-    "前端": _FRONTENDS + r"|Flutter|Element\s*(?:Plus|UI)|HTML|CSS",
+    "后端": "|".join(_BACKENDS.values()),
+    "前端": _FRONTENDS + r"|Element\s*(?:Plus|UI)|HTML|CSS",
     "数据库": _DATABASES,
-    "语言": _LANGUAGES + r"|JDK|Kotlin|Dart|Ruby|Go",
+    "语言": _LANGUAGES + r"|JDK",
 }
 _CORE_ORDER = ("后端", "前端", "数据库", "语言", "数据处理", "其他")
 _EMPTY_CHOICES = {"", "无", "暂无", "待定", "未指定", "待确认", "技术选型", "技术", "-", "—"}
@@ -38,7 +38,7 @@ _LAYER_PREFIX = re.compile(
 def _layer(layer: str) -> str:
     if any(word in layer for word in ("数据库", "数据存储", "持久化数据库")):
         return "数据库"
-    if any(word in layer for word in ("后端", "服务端", "桌面框架", "桌面界面框架")):
+    if any(word in layer for word in ("后端", "服务端", "桌面框架", "桌面界面框架", "微服务", "服务框架")):
         return "后端"
     if any(word in layer for word in ("前端", "客户端", "页面框架", "小程序")):
         return "前端"
@@ -94,8 +94,8 @@ def _prose_rows(text: str, *, in_technology_chapter: bool = True) -> list[list[s
 
 _ALIASES = {
     "postgres": "postgresql", "jdk": "java", "mssql": "sqlserver",
-    "servlet": "jsp", "javaweb": "jsp", "小程序": "微信小程序",
-    "vuejs": "vue", "reactjs": "react", "expressjs": "express",
+    "servlet": "jsp", "golang": "go", "springcloudalibaba": "springcloud",
+    "tarojs": "taro", "vuejs": "vue", "reactjs": "react", "expressjs": "express",
 }
 _VERSION = re.compile(r"[ \t]*v?(\d+(?:\.(?:\d+|x))*)$", re.I)
 _VERSION_NOTE = re.compile(r"^(?:v\s*|版本\s*)?(\d+(?:\.(?:\d+|x))*)(?![\w.])", re.I)
@@ -107,9 +107,18 @@ def _tech_key(value: str) -> str:
 
 
 def _keys(text: str, layer: str) -> set[str]:
+    # “Java Web”是平台名，避免把其中的 Java 再当成独立的语言行要求。
+    if layer == "语言":
+        text = re.sub(_BACKENDS["javaweb"], "", text, flags=re.I)
     keys = {_tech_key(value) for value in _tech_matches(text, _NAMES[layer])}
-    if "springboot" in keys or "springmvc" in keys:
-        keys.add("spring")
+    if keys & _SPRING_FAMILY:
+        keys.update(("spring", "javaweb"))
+    if "jsp" in keys:
+        keys.add("javaweb")
+    if keys & {"微信小程序", "支付宝小程序", "抖音小程序"}:
+        keys.add("小程序")
+    if keys & {"nestjs", "express", "koa", "koajs", "fastify"}:
+        keys.add("nodejs")
     if layer == "前端" and (core := keys - {"elementplus", "elementui", "html", "css"}):
         return core
     return keys

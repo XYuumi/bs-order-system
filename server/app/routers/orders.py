@@ -1784,7 +1784,7 @@ def ai_revise_requirement(
     ensure_ai_quota(db, user.id)
 
     if not ai_available(db):
-        raise HTTPException(status_code=503, detail="AI 未配置，无法按建议修改（可在系统设置页配置 DeepSeek）")
+        raise HTTPException(status_code=503, detail="AI 未配置，无法按建议修改（可在 AI 中心配置供应商）")
     try:
         document = revise_by_ai(
             db, body.document, body.instruction, order.title, order.tech_stack,

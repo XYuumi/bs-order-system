@@ -283,7 +283,7 @@
                   <div class="empty-btns">
                     <el-button v-if="canGenerate" type="primary" :loading="generatingMode === 'auto'" :disabled="generating" @click="generate('auto')">
                       <Icon :icon="directApply ? 'ri:file-search-line' : 'ri:flashlight-line'" />
-                      {{ systemImport ? '导入九章 JSON' : directApply ? '解析上传文档' : 'AI 智能生成（DeepSeek）' }}
+                      {{ systemImport ? '导入九章 JSON' : directApply ? '解析上传文档' : 'AI 智能生成' }}
                     </el-button>
                     <el-button :type="canGenerate ? 'default' : 'primary'" :loading="generatingMode === 'template'" :disabled="generating" @click="generate('template')">纯模板生成</el-button>
                     <el-button :disabled="generating" @click="uploadReplaceRequirement">上传需求书</el-button>
@@ -1117,7 +1117,7 @@ async function generate(mode) {
   try {
     // 显式起草，避免配置在点击后变化时旧版 auto 兼容分支自动切到模板。
     const requestMode = mode === 'auto' && !directApply.value && !systemImport.value ? 'ai' : mode
-    const data = await http.post(`/orders/${orderId.value}/requirement/generate`, { mode: requestMode }, { timeout: 300000 })
+    const data = await http.post(`/orders/${orderId.value}/requirement/generate`, { mode: requestMode }, { timeout: 0 })
     if (seq !== loadSeq) return
     if (data.tech_stack_warning) ElMessage.warning({ message: data.note, duration: 9000, showClose: true })
     else if (data.source === 'ai') ElMessage.success('AI 生成完成，可在线编辑或直接下载')
@@ -1188,7 +1188,7 @@ async function fetchSummary() {
   const seq = loadSeq
   summaryLoading.value = true
   try {
-    const data = await http.get(`/orders/${orderId.value}/ai/summary`, { timeout: 60000 })
+    const data = await http.get(`/orders/${orderId.value}/ai/summary`, { timeout: 0 })
     if (seq !== loadSeq) return
     aiSummary.value = data.summary
     try { sessionStorage.setItem(`ai-sum-${orderId.value}`, data.summary) } catch { /* 隐私模式等场景忽略 */ }
@@ -1636,6 +1636,7 @@ async function loadDiff(ai = false) {
   try {
     const data = await http.get(`/orders/${orderId.value}/requirement/diff`, {
       params: { version_id: diffVersionId.value, ai: ai === true },
+      ...(ai === true ? { timeout: 0 } : {}),
     })
     if (seq !== diffSeq) return
     diffData.value = data

@@ -305,7 +305,7 @@ class ChatMessage(Base):
 
 
 class AiUsage(Base):
-    """AI Token 用量：所有 DeepSeek 调用出口统一记账（chat/需求书/摘要/周报/diff/标题分析）。"""
+    """AI Token 用量：所有供应商调用出口统一记账（chat/需求书/摘要/周报/diff/标题分析）。"""
     __tablename__ = "ai_usage"
     __table_args__ = (
         Index("ix_ai_usage_scene", "scene"),

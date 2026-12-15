@@ -321,7 +321,7 @@ def ai_report(
     user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """AI 经营报告：汇总近 7/30 天数据交给 DeepSeek 输出 Markdown 分析（含收入，仅管理员）。"""
+    """AI 经营报告：汇总近 7/30 天数据交给 AI 输出 Markdown 分析（含收入，仅管理员）。"""
     from ..services.docgen.ai import AIGenerationError, deepseek_chat, get_ai_config
     from ..services.ai_quota import ensure_ai_quota
 
@@ -402,7 +402,7 @@ def ai_report(
 
     log_op(db, "ai_report", request=request, user=user, detail={"period": period, "days": days})
     db.commit()
-    cfg_model = get_ai_config(db)["model"]
+    cfg_model = db.info.get("last_ai_model") or get_ai_config(db)["model"]
     return {"report": report, "period": period, "days": days, "model": cfg_model, "generated_at": now.strftime("%Y-%m-%d %H:%M")}
 
 

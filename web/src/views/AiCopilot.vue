@@ -373,7 +373,7 @@ async function runBrief() {
   if (briefLoading.value) return
   briefLoading.value = true
   try {
-    brief.value = await http.post('/ai-ops/risk-brief', {}, { timeout: 120000 })
+    brief.value = await http.post('/ai-ops/risk-brief', {}, { timeout: 0 })
     ElMessage.success('作战简报已生成')
   } catch {
     // 超时或模型异常时保留上一份简报，错误提示由 axios 拦截器统一处理
@@ -414,7 +414,7 @@ async function runReply() {
   try {
     reply.value = await http.post('/ai-ops/reply', {
       order_id: toolOrder.value, scene: replyScene.value, tone: replyTone.value,
-    }, { timeout: 120000 })
+    }, { timeout: 0 })
   } catch {
     // 抽屉保留输入区，用户可直接重试；错误提示由 axios 拦截器统一处理
     reply.value = null
@@ -431,7 +431,7 @@ async function runReview(orderId) {
   reviewVisible.value = true
   toolLoading.value = 'review:' + id
   try {
-    review.value = await http.post('/ai-ops/requirement-review', { order_id: id }, { timeout: 180000 })
+    review.value = await http.post('/ai-ops/requirement-review', { order_id: id }, { timeout: 0 })
   } catch {
     // 失败时关闭抽屉，避免 v-loading 永久转圈
     reviewVisible.value = false
@@ -448,7 +448,7 @@ async function runAcceptance(orderId) {
   acceptanceVisible.value = true
   toolLoading.value = 'acceptance:' + id
   try {
-    const res = await http.post('/ai-ops/acceptance', { order_id: id }, { timeout: 180000 })
+    const res = await http.post('/ai-ops/acceptance', { order_id: id }, { timeout: 0 })
     acceptance.value = res.markdown || ''
     if (!acceptance.value) ElMessage.warning('AI 未返回清单内容，请重试')
   } catch {

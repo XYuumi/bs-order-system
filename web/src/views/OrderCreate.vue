@@ -886,7 +886,7 @@ async function doAnalyze() {
   analysis.value = null
   aiError.value = ''
   try {
-    const data = await http.post('/orders/ai/analyze-title', { title }, { timeout: 60000 })
+    const data = await http.post('/orders/ai/analyze-title', { title }, { timeout: 0 })
     if (seq !== aiSeq) return
     if (!PROJECT_TYPES.some((p) => p.value === data?.analysis?.project_type)) {
       aiError.value = '未获取到分析结果，请重试或手动选择'

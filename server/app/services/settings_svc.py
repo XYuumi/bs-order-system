@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
+from ..config import DEEPSEEK_BASE_URL, DEEPSEEK_MODEL, DEEPSEEK_TIMEOUT
 from ..models import Setting
 
 DEFAULT_SETTINGS = {
@@ -9,9 +10,9 @@ DEFAULT_SETTINGS = {
     "agent_base_price": "50",      # 代理基础单价（白色品质 1x）
     "site_name": "毕设接单管理系统",
     "deepseek_api_key": "",
-    "deepseek_base_url": "https://api.deepseek.com",
-    "deepseek_model": "deepseek-flash",
-    "deepseek_timeout": "180",
+    "deepseek_base_url": DEEPSEEK_BASE_URL,
+    "deepseek_model": DEEPSEEK_MODEL,
+    "deepseek_timeout": str(DEEPSEEK_TIMEOUT),
     "webhook_url": "",
     # 订单详情防截图水印开关（1 开 / 0 关，默认开）
     "watermark_enabled": "1",
@@ -33,7 +34,7 @@ def get_setting(db: Session, key: str, default: str | None = None) -> str | None
 
 def get_settings_map(db: Session, keys: list[str] | None = None) -> dict[str, str]:
     rows = db.query(Setting).all()
-    stored = {r.key: r.value for r in rows if r.value not in (None, "")}
+    stored = {r.key: r.value for r in rows if r.key != "ai_providers" and r.value not in (None, "")}
     result = dict(DEFAULT_SETTINGS)
     result.update(stored)
     if keys:

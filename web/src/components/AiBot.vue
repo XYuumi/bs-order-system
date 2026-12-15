@@ -191,7 +191,7 @@ async function send(text) {
   try {
     const data = await http.post('/chat', {
       messages: messages.value.slice(-10).map((m) => ({ role: m.role, content: m.content })),
-    }, { timeout: 90000 })
+    }, { timeout: 0 })
     messages.value.push({ role: 'assistant', content: data.reply, actions: data.actions || [], at: new Date().toISOString() })
     saveChat()
   } catch (err) {

@@ -376,7 +376,7 @@
             <div class="rp-meta">{{ reportData.generated_at }} 生成 · {{ reportData.model }} · 数据库真实统计</div>
             <div class="rp-content" v-html="reportHtml" />
           </div>
-          <EmptyState v-else icon="ri:bar-chart-box-line" title="还没有生成报告" description="基于真实经营数据，由 DeepSeek 输出分析与建议" />
+          <EmptyState v-else icon="ri:bar-chart-box-line" title="还没有生成报告" description="基于真实经营数据，由 AI 输出分析与建议" />
         </div>
     </aside>
   </div>
@@ -858,7 +858,7 @@ watch(reportOpen, (open) => {
 async function genReport() {
   reportLoading.value = true
   try {
-    reportData.value = await http.get('/stats/ai-report', { params: { period: reportPeriod.value }, timeout: 180000 })
+    reportData.value = await http.get('/stats/ai-report', { params: { period: reportPeriod.value }, timeout: 0 })
   } catch { /* 拦截器处理 */ } finally { reportLoading.value = false }
 }
 async function copyReport() {

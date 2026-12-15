@@ -96,19 +96,32 @@ def short_name(title: str) -> str:
 # 技术栈预设：题目和技术偏好里的明确选型优先
 # ---------------------------------------------------------------------------
 
+# 组合名称优先于 Spring、Java Web 和 JSP，避免 SSM + JSP 退化成纯 Servlet。
 _BACKENDS = {
-    "jsp": r"JSP|Servlet|Java\s*Web",
+    "ssm": r"SSM",
+    "springcloud": r"Spring[ ._-]*Cloud(?:[ ._-]*Alibaba)?",
     "springboot": r"Spring[ ._-]*Boot",
+    "springmvc": r"Spring[ ._-]*MVC",
     "spring": r"Spring",
+    "jsp": r"JSP|Servlet",
+    "javaweb": r"Java\s*Web",
     "django": r"Django",
     "fastapi": r"FastAPI",
     "flask": r"Flask",
-    "node": r"Node\.?\s*JS|Express(?:\.js)?|Nest(?:\.js|JS)|Koa(?:\.js)?",
+    "node": r"Node\.?\s*JS|Express(?:\.js)?|Nest\.?JS|Koa(?:\.js)?|Fastify",
+    "laravel": r"Laravel",
+    "thinkphp": r"ThinkPHP",
+    "aspnet": r"ASP\.NET(?:\s*Core)?",
+    "rails": r"Ruby\s+on\s+Rails",
+    "gin": r"Gin",
     "swing": r"Swing",
+    "javafx": r"JavaFX",
 }
 _DATABASES = r"PostgreSQL|Postgres|MySQL|MariaDB|SQLite|MongoDB|SQL\s*Server|MSSQL|Oracle|DuckDB|Redis"
-_FRONTENDS = r"微信小程序|小程序|Vue(?:\.js)?|React(?:\s+Native|\.js)?|Next\.js|Angular|Svelte(?:Kit)?|uni-app"
-_LANGUAGES = r"Python|JavaScript|TypeScript|Java|PHP|C#|C\+\+|Golang|Rust"
+_FRONTENDS = (r"微信小程序|支付宝小程序|抖音小程序|小程序|Taro(?:\.js)?|Vue(?:\.js)?|React(?:\s+Native|\.js)?|"
+              r"Next\.js|Nuxt(?:\.js)?|Angular|Svelte(?:Kit)?|uni-?app|Flutter|SwiftUI|Jetpack\s*Compose|ArkUI")
+_LANGUAGES = r"Python|JavaScript|TypeScript|Java|PHP|C#|C\+\+|Golang|Go|Rust|Kotlin|Swift|Dart|Ruby|ArkTS"
+_SPRING_FAMILY = {"spring", "springmvc", "springboot", "springcloud", "ssm"}
 
 
 def _tech_matches(source: str, names: str) -> list[str]:
@@ -134,16 +147,30 @@ def _database_family(source: str) -> str:
     return "postgresql" if name == "postgres" else name
 
 
-def selection_conflict(title: str, preference: str | None, rows: list, db_intro: str) -> bool:
+def selection_conflict(title: str, preference: str | None, rows: list, db_intro: str, *,
+                       source_label: str = "") -> bool:
     """只阻止可以明确判定的单一框架/数据库冲突，不推断未提到的选型。"""
-    expected = _backend_choice(title)[0] or _backend_choice(preference or "")[0]
-    frameworks = {_backend_choice(value)[0] for layer, value, *_ in rows
-                  if "后端" in layer or "服务端" in layer or "桌面" in layer}
-    frameworks.discard(None)
-    if expected and len(frameworks) == 1 and expected not in frameworks:
-        if not (expected == "spring" and "springboot" in frameworks):
+    # 资料只指定数据库时，题目中的框架仍然有效，反之亦然。
+    expected = _backend_choice(source_label)[0] or _backend_choice(title)[0] or _backend_choice(preference or "")[0]
+    backend_rows = [value for layer, value, *_ in rows
+                    if any(tag in layer for tag in ("后端", "服务端", "桌面", "微服务", "服务框架"))]
+    frameworks = {_backend_choice(value)[0] for value in backend_rows} - {None}
+    # 同一 Spring 组合可能写成一行或拆成多行，独立的多个后端仍不做猜测。
+    if expected and frameworks and (len(frameworks) == 1 or frameworks <= _SPRING_FAMILY):
+        backend = " ".join(backend_rows)
+        stack = " ".join(value for _, value, *_ in rows)
+        if expected == "ssm" and frameworks & {"springboot", "springcloud"}:
             return True
-    requested = _database_family(title) or _database_family(preference or "")
+        compatible = (
+            _tech_matches(backend, _BACKENDS[expected])
+            or (expected == "spring" and frameworks <= _SPRING_FAMILY)
+            or (expected == "javaweb" and frameworks <= _SPRING_FAMILY | {"jsp"})
+            or (expected == "ssm" and "springmvc" in frameworks and _tech_matches(stack, "MyBatis"))
+            or (expected == "springmvc" and "ssm" in frameworks)
+        )
+        if not compatible:
+            return True
+    requested = _database_family(source_label) or _database_family(title) or _database_family(preference or "")
     selected = {_database_family(value) for layer, value, *_ in rows if "数据库" in layer or "数据存储" in layer}
     selected.discard("")
     if len(selected) > 1:
@@ -160,7 +187,7 @@ def _stack_preset(tech_stack: str | None, title: str = "") -> dict:
     backend, selected = _backend_choice(title)
     if not backend:
         backend, selected = _backend_choice(preference)
-    presets = {"jsp": _preset_jsp, "springboot": _preset_springboot, "django": _preset_django}
+    presets = {"jsp": _preset_jsp, "javaweb": _preset_jsp, "springboot": _preset_springboot, "django": _preset_django}
     language = _preferred_tech(title, preference, _LANGUAGES)
     frontend = _preferred_tech(title, preference, _FRONTENDS)
     subject = re.match(r"^(?:基于|采用|使用)\s*(.{1,40}?)的", title)
@@ -176,7 +203,7 @@ def _stack_preset(tech_stack: str | None, title: str = "") -> dict:
     elif backend or frontend or language or explicit or _tech_matches(title, _DATABASES):
         rows = []
         if selected:
-            layer = {"swing": "桌面界面框架", "node": "后端技术"}.get(backend, "后端框架")
+            layer = {"swing": "桌面界面框架", "javafx": "桌面界面框架", "node": "后端技术"}.get(backend, "后端框架")
             rows.append([layer, " + ".join(selected), ""])
         if explicit:
             known = "|".join((*_BACKENDS.values(), _DATABASES, _FRONTENDS, _LANGUAGES))
