@@ -180,7 +180,8 @@ def test_ai_revision_preserves_imported_mode_and_omitted_fields(monkeypatch):
         "key": "dummy", "base_url": "https://example.invalid", "model": "m", "timeout": 5,
     })
     monkeypatch.setattr(ai, "assert_safe_url", lambda url: None)
-    monkeypatch.setattr(ai, "_post_json", lambda *args, **kwargs: response)
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(ai, "_post_json", AsyncMock(return_value=response))
     result = ai.revise_by_ai(None, base, "更改技术简介", "导入稿", None)
     assert result["mode"] == "imported"
     assert result["chapters"]["tech"]["intro"] == "新版"

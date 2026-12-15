@@ -1,6 +1,7 @@
 """多供应商需求书生成：题目 → 九章结构 JSON（与模板同 Schema）。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -10,6 +11,7 @@ import httpx
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from sqlalchemy.orm import Session
 
+from ..ai_timeout import AIGenerationError, BudgetExpired, check_budget, run_upstream
 from ..ai_protocol import anthropic_payload, anthropic_response, endpoint
 from ..ai_providers import DEFAULT_TOKENS, providers
 from ...urlguard import assert_safe_url
@@ -83,24 +85,20 @@ def _tech_rules(tech_stack: str | None, has_context: bool, source: SourceTechnol
         "技术栈未指定：请根据题目选择最合适的技术组合，题目指明语言/框架/平台时必须以其为核心（如题目含 Python 则用 Python 系技术栈）。"
 
 
-class AIGenerationError(Exception):
-    pass
-
-
 class InvalidGenerationJSON(AIGenerationError):
     """仅最后一家供应商仍返回不可解析的 JSON 时，追加转义要求重试一次。"""
 
 
-def _post_json(client: httpx.Client, url: str, *, headers: dict, payload: dict):
+async def _post_json(client: httpx.AsyncClient, url: str, *, headers: dict, payload: dict):
     """POST 并对 DeepSeek 网关的瞬时性 400（Model Not Exist）自动重试一次。
 
     该错误在密钥/模型名均正确时也会偶发（实测同参数重试即成功），
     属供应商侧抖动；只重试一次、只认这一种错误文本，其余原样返回。
     """
-    resp = client.post(url, json=payload, headers=headers)
+    resp = await client.post(url, json=payload, headers=headers)
     if resp.status_code == 400 and "model not exist" in resp.text.lower():
-        time.sleep(2)
-        resp = client.post(url, json=payload, headers=headers)
+        await asyncio.sleep(2)
+        resp = await client.post(url, json=payload, headers=headers)
     return resp
 
 
@@ -135,6 +133,23 @@ def ai_available(db: Session) -> bool:
     return bool(get_ai_config(db)["key"])
 
 
+async def _send_completion(client, url, headers, body, anthropic):
+    resp = await _post_json(client, url, headers=headers, payload=body)
+    # 一些兼容网关只接受新版 Token 参数，或不支持采样参数、JSON 模式。
+    while not anthropic and resp.status_code in (400, 422):
+        error = resp.text.lower()
+        if "max_completion_tokens" in error and "max_tokens" in body:
+            body["max_completion_tokens"] = body.pop("max_tokens")
+        elif "temperature" in error and "temperature" in body:
+            body.pop("temperature")
+        elif "response_format" in error and "response_format" in body:
+            body.pop("response_format")
+        else:
+            raise AIGenerationError(f"HTTP {resp.status_code}")
+        resp = await client.post(url, json=body, headers=headers)
+    return resp
+
+
 def _request(db, cfg, payload, *, scene, user_id, order_id):
     url, headers = endpoint(cfg)
     assert_safe_url(url)
@@ -145,20 +160,7 @@ def _request(db, cfg, payload, *, scene, user_id, order_id):
     if anthropic:
         body = anthropic_payload(body)
     start = time.monotonic()
-    with httpx.Client(timeout=cfg["timeout"]) as client:
-        resp = _post_json(client, url, headers=headers, payload=body)
-        # 一些兼容网关只接受新版 Token 参数，或不支持采样参数、JSON 模式。
-        while not anthropic and resp.status_code in (400, 422):
-            error = resp.text.lower()
-            if "max_completion_tokens" in error and "max_tokens" in body:
-                body["max_completion_tokens"] = body.pop("max_tokens")
-            elif "temperature" in error and "temperature" in body:
-                body.pop("temperature")
-            elif "response_format" in error and "response_format" in body:
-                body.pop("response_format")
-            else:
-                raise AIGenerationError(f"HTTP {resp.status_code}")
-            resp = client.post(url, json=body, headers=headers)
+    resp = run_upstream(cfg["timeout"], _send_completion, url, headers, body, anthropic)
     if resp.status_code != 200:
         raise AIGenerationError(f"HTTP {resp.status_code}")
     data = resp.json()
@@ -189,6 +191,7 @@ def _complete(db, payload, *, scene, user_id=None, order_id=None, validate=None,
     failures = []
     chain = [first, *first.get("fallbacks", [])]
     for index, cfg in enumerate(chain, 1):
+        check_budget()
         try:
             msg = _request(db, cfg, payload, scene=scene, user_id=user_id, order_id=order_id)
             try:
@@ -201,9 +204,12 @@ def _complete(db, payload, *, scene, user_id=None, order_id=None, validate=None,
                 msg = _request(db, cfg, {**payload, "messages": [retry, user]}, scene="docgen_retry",
                                user_id=user_id, order_id=order_id)
                 result = validate(msg["content"])
+            check_budget()
             if db is not None:
                 db.info["last_ai_model"] = cfg["model"]
             return result
+        except BudgetExpired:
+            raise
         except AIGenerationError as exc:
             reason = str(exc)
         except httpx.TimeoutException:
@@ -253,25 +259,31 @@ def test_provider(db, cfg, user_id):
 def list_models(cfg):
     url, headers = endpoint(cfg, models=True)
     assert_safe_url(url)
+    try:
+        return run_upstream(cfg["timeout"], _model_pages, url, headers, cfg["key"])
+    except httpx.TimeoutException as exc:
+        raise AIGenerationError("获取模型列表超时，可手动输入模型 ID") from exc
+
+
+async def _model_pages(client, url, headers, key):
     ids, cursors = {}, set()
     params = {}
-    with httpx.Client(timeout=cfg["timeout"]) as client:
-        while True:
-            resp = client.get(url, headers=headers, params=params)
-            if resp.status_code != 200:
-                raise AIGenerationError(f"读取模型列表失败（HTTP {resp.status_code}），可手动输入模型 ID")
-            data = resp.json()
-            for row in data["data"]:
-                model = row.get("id")
-                if isinstance(model, str) and model.strip() and model != cfg["key"]:
-                    ids[model] = None
-            if not data.get("has_more"):
-                break
-            cursor = data.get("last_id")
-            if not cursor or cursor in cursors or len(cursors) >= 100:
-                raise AIGenerationError("模型列表分页异常，可手动输入模型 ID")
-            cursors.add(cursor)
-            params = {"after_id": cursor}
+    while True:
+        resp = await client.get(url, headers=headers, params=params)
+        if resp.status_code != 200:
+            raise AIGenerationError(f"读取模型列表失败（HTTP {resp.status_code}），可手动输入模型 ID")
+        data = resp.json()
+        for row in data["data"]:
+            model = row.get("id")
+            if isinstance(model, str) and model.strip() and model != key:
+                ids[model] = None
+        if not data.get("has_more"):
+            break
+        cursor = data.get("last_id")
+        if not cursor or cursor in cursors or len(cursors) >= 100:
+            raise AIGenerationError("模型列表分页异常，可手动输入模型 ID")
+        cursors.add(cursor)
+        params = {"after_id": cursor}
     return list(ids)
 
 

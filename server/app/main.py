@@ -16,6 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import ALLOWED_ORIGINS, COOKIE_SECURE, UPLOAD_DIR
 from .routers import ai_ops, announcements, api_v1, auth, chat, excel, files, health, logs, messages, notifications, orders, paper, settings, share, stats, status_reverts, suggestions, templates, users
+from .services.ai_timeout import request_budget
 from .ws import ws_endpoint
 
 # 过期分片上传会话的清理间隔（秒）
@@ -145,7 +146,8 @@ async def security_middleware(request: Request, call_next):
         if origin and origin not in ALLOWED_ORIGINS and not _same_origin(request, origin):
             return JSONResponse({"detail": "跨站请求被拒绝"}, status_code=403)
 
-    response = await call_next(request)
+    with request_budget():
+        response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Referrer-Policy", "no-referrer")

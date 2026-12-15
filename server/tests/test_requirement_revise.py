@@ -116,25 +116,12 @@ def test_ai_revise_truncated_output_falls_back_to_original_chapters(db):
             import json as _json
             return {"choices": [{"message": {"content": _json.dumps(truncated, ensure_ascii=False)}}], "usage": {}}
 
-    class FakeClient:
-        def __init__(self, *a, **k):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def post(self, *a, **k):
-            return FakeResp()
-
     import app.services.docgen.ai as ai_module
-    from unittest.mock import patch
+    from unittest.mock import AsyncMock, patch
 
     with patch.object(ai_module, "get_ai_config", fake_config), \
             patch.object(ai_module, "assert_safe_url", lambda u: None), \
-            patch.object(ai_module.httpx, "Client", FakeClient):
+            patch.object(ai_module, "_post_json", AsyncMock(return_value=FakeResp())):
         result = revise_by_ai(db, base, "改一下目标", "测试需求书", None)
 
     assert result["chapters"]["goal"]["paragraphs"] == ["AI 改过的目标"]

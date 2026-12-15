@@ -1,6 +1,6 @@
 """v1.25.4 生成与导入回归。AI 响应由内存桩提供。"""
 import json
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException
@@ -20,8 +20,8 @@ def _model(monkeypatch, content, *, status=200, finish="stop"):
     monkeypatch.setattr(ai, "assert_safe_url", lambda url: None)
     response = Mock(status_code=status, text="unavailable")
     response.json.return_value = {"choices": [{"message": {"content": content}, "finish_reason": finish}]}
-    monkeypatch.setattr(ai, "_post_json", lambda *a, **kw: response)
-    monkeypatch.setattr(ai, "httpx", MagicMock())
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(ai, "_post_json", AsyncMock(return_value=response))
 
 
 def _prevent_real_post(*args, **kwargs):
