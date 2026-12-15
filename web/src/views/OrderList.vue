@@ -10,8 +10,12 @@
         <el-button v-if="canCreate" type="primary" @click="router.push('/orders/create')">
           <Icon icon="ri:add-line" />新建订单
         </el-button>
-        <el-button class="bs-eye-btn" size="small" circle title="价格显示/脱敏切换" @click="togglePriceMask">
-          <Icon :icon="priceMasked ? 'ri:lock-line' : 'ri:eye-line'" />
+        <el-button
+          class="bs-eye-btn" size="small" circle
+          :title="priceToggleLabel" :aria-label="priceToggleLabel"
+          @click="togglePriceMask"
+        >
+          <Icon :icon="priceMasked ? 'ri:eye-close-line' : 'ri:eye-line'" width="16" height="16" aria-hidden="true" />
         </el-button>
         <ExcelIO
           v-if="auth.isStaffView" kind="orders" :params="exportParams"
@@ -465,6 +469,7 @@ function setTableSize(v) {
 // ===== 价格脱敏：把本页价格里的数字换成 *（截图 / 投屏时用），开关状态记在浏览器本地 =====
 const PRICE_MASK_STORE = 'bs-price-mask'
 const priceMasked = ref(localStorage.getItem(PRICE_MASK_STORE) === '1')
+const priceToggleLabel = computed(() => priceMasked.value ? '显示价格' : '隐藏价格')
 
 function togglePriceMask() {
   priceMasked.value = !priceMasked.value
