@@ -282,3 +282,86 @@ def test_compatibility_retries_share_provider_timeout(monkeypatch):
     with ai_timeout.request_budget(), pytest.raises(httpx.TimeoutException):
         ai_timeout.run_upstream(0.2, ai._send_completion, "https://a.example", {}, {"temperature": 1}, False)
     assert calls == ["a.example", "a.example"]
+
+
+@pytest.mark.parametrize("notes", ["", "小程序端预约实验设备，审批时再次校验时段冲突，支持领取归还。"])
+def test_last_provider_repairs_missing_chapters_once(admin_client, db, monkeypatch, order_factory, notes):
+    save(admin_client, [FIRST])
+    title = "微信小程序实验室预约" if notes else "网络文本分析与用户画像研究"
+    oid = order_factory(title, requirement_notes=notes)["id"]
+    draft = build_template_doc(title)
+    tech = draft["chapters"].pop("tech")
+    draft["chapters"]["goal"]["paragraphs"] = ["原目标"]
+    draft["chapters"]["database"]["tables"][0]["columns"] = []
+    correction = build_template_doc(title)["chapters"]
+    correction["tech"] = tech
+    correction["goal"]["paragraphs"] = ["无关改写"]
+    calls = []
+
+    def handle(req):
+        prompt = json.loads(req.content)["messages"][-1]["content"]
+        assert title in prompt and (notes in prompt if notes else "由你按题目选型" in prompt)
+        calls.append(prompt)
+        content = draft if len(calls) == 1 else {"chapters": correction}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(content)}}]})
+
+    transport(monkeypatch, handle)
+    path = f"/api/orders/{oid}/requirement"
+    res = admin_client.post(path + "/generate", json={"mode": "ai"})
+    assert res.status_code == 200, res.text
+    assert len(calls) == 2 and "本轮只补全以下章节：tech、database" in calls[1]
+    assert "tables.1.columns" in calls[1]
+    doc = res.json()["document"]
+    assert set(doc["chapters"]) == set(ai.CHAPTER_ORDER)
+    assert doc["chapters"]["goal"]["paragraphs"] == ["原目标"]
+    assert doc["chapters"]["database"]["tables"][0]["columns"]
+    assert db.query(AiUsage).filter_by(order_id=oid, scene="docgen_retry").count() == 1
+
+
+def test_failed_repair_keeps_original_and_reports_safe_path(admin_client, monkeypatch, order_factory):
+    save(admin_client, [FIRST])
+    oid = order_factory("已有原稿")["id"]
+    path = f"/api/orders/{oid}/requirement"
+    assert admin_client.post(path + "/generate", json={"mode": "template"}).status_code == 200
+    before = admin_client.get(path).json()
+    draft = build_template_doc("已有原稿")
+    draft["chapters"]["tech"]["stack_table"] = [["后端", {"private-1": 1}, ""]]
+    calls = []
+
+    def handle(req):
+        calls.append(req.url.host)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(draft)}}]})
+
+    transport(monkeypatch, handle)
+    result = admin_client.post(path + "/generate", json={"mode": "ai"})
+    assert result.status_code == 502 and "八、技术架构" in result.text
+    assert "stack_table.1.2" in result.text and "private-1" not in result.text
+    assert calls == ["a.example", "a.example"]
+    assert admin_client.get(path).json() == before
+
+
+def test_equivalent_chapter_shapes_without_template_fill():
+    parts = build_template_doc("设备预约")["chapters"]
+    parts["goal"] = {"paragraphs": "核验归还设备"}
+    parts["roles"] = [{"name": "教师", "points": ["领取设备"]}]
+    parts["tech"]["stack_table"] = [["客户端", "小程序"], ["后端", "FastAPI", None], ["语言", "Python", 3]]
+    parts["tech"]["structure"] = [["app", "预约模块"]]
+    parts["database"]["tables"][0]["columns"] = [["device_id", "BIGINT"]]
+    result = ai._validated_generation(parts, "设备预约", None)["chapters"]
+    assert result["goal"]["paragraphs"] == ["核验归还设备"]
+    assert result["roles"]["roles"] == parts["roles"]
+    assert result["tech"]["structure"] == [{"dir": "app", "desc": "预约模块"}]
+    assert result["tech"]["stack_table"] == [["客户端", "小程序", ""], ["后端", "FastAPI", ""], ["语言", "Python", "3"]]
+    assert result["database"]["tables"][0]["columns"] == [["device_id", "BIGINT", ""]]
+
+
+def test_repaired_tech_still_checked_against_order(monkeypatch):
+    draft = build_template_doc("选型冲突")
+    draft["chapters"].pop("tech")
+    tech = build_template_doc("选型冲突")["chapters"]["tech"]
+    tech["stack_table"] = [["后端", "Django", ""]]
+    replies = iter([draft, {"chapters": {"tech": tech}}])
+    monkeypatch.setattr(ai, "get_ai_config", lambda db: {"key": "test"})
+    monkeypatch.setattr(ai, "_request", lambda *args, **kw: {"content": json.dumps(next(replies))})
+    with pytest.raises(ai.AIGenerationError, match="冲突"):
+        ai.generate_by_ai(None, "选型冲突", "FastAPI")
