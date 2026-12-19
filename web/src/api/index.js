@@ -26,6 +26,9 @@ http.interceptors.response.use(
       pathname.startsWith('/deliver/') || pathname.startsWith('/screen/') || pathname.startsWith('/rank/')
     if (status === 401) {
       if (!isPublicPage) window.location.href = '/login'
+    } else if (error.config?.quietPoll) {
+      // 状态轮询由详情页退避重试，断网时不重复弹窗。
+      return Promise.reject(error)
     } else if (status === 429) {
       ElMessage.warning(typeof detail === 'string' ? detail : '请求过于频繁，请稍后再试')
     } else {

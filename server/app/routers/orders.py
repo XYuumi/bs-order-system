@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
+from uuid import uuid4
 from zipfile import BadZipFile
 
 from pydantic import BaseModel, Field
@@ -12,7 +17,8 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, selectinload
 
-from ..database import get_db
+from ..database import SessionLocal, get_db
+from ..services.ai_timeout import AI_BUDGET_SECONDS, request_budget
 from ..deps import get_current_user, require_admin, require_staff
 from ..constants import SOURCE_REQUIREMENT_MAX_CHARS
 from ..models import OperationLog, Order, OrderFile, Quality, StatusRevertRequest, User
@@ -974,6 +980,7 @@ def get_order(
     view = order_view(order, user.role, with_requirement=False)
     # 代理可看到实际按钮动作，无需下发内部原文或要点。
     view["requirement_action"] = _requirement_action(order)
+    view["generation"] = _generation_status(db, order.id)
     view["allowed_statuses"] = allowed_statuses(order, user)
     view["revert_target"] = revert_target(order, user)
     pending_revert = (
@@ -997,7 +1004,7 @@ def get_order(
     logs = (
         db.query(OperationLog)
         .filter(OperationLog.entity_type == "order", OperationLog.entity_id == order.id)
-        .order_by(OperationLog.created_at.desc())
+        .order_by(OperationLog.created_at.desc(), OperationLog.id.desc())
         .limit(50)
         .all()
     )
@@ -1663,22 +1670,137 @@ def _generation_inputs(order: Order) -> tuple:
             order.requirement_notes, order.requirement, order.requirement_updated_at)
 
 
+# 用同一条订单的行锁串行登记任务。任务开始即提交，模型调用期间不持有订单锁。
+_GENERATION_EVENTS = ("requirement_generate_start", "requirement_generate", "requirement_generate_failed")
+_generation_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="docgen")
+_generation_slots = BoundedSemaphore(4)
+
+
+def _generation_status(db, order_id):
+    entry = (db.query(OperationLog).filter_by(entity_type="order", entity_id=order_id)
+             .filter(OperationLog.action.in_(_GENERATION_EVENTS)).order_by(OperationLog.id.desc()).first())
+    if not entry:
+        return None
+    try:
+        info = json.loads(entry.detail or "{}")
+    except ValueError:
+        return None
+    if not isinstance(info, dict) or not info.get("job"):
+        return None
+    state = dict(zip(_GENERATION_EVENTS, ("running", "succeeded", "failed")))[entry.action]
+    elapsed = max(0, int(time.time() - info["started"]))
+    # 进程意外退出时不永久锁住订单。晚到的结果仍须通过任务号及期限校验。
+    if state == "running" and elapsed >= AI_BUDGET_SECONDS + 120:
+        state = "failed"
+        info["error"] = "任务已超时或服务重启，请重新生成"
+    return {"job": info["job"], "state": state, "elapsed": info.get("seconds", elapsed),
+            "error": info.get("error"), "note": info.get("note"), "warning": info.get("warning", False)}
+
+
+@router.get("/{order_id}/requirement/generation")
+def generation_status(order_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    order = get_order_or_404(db, order_id)
+    ensure_access(order, user)
+    return _generation_status(db, order.id)
+
+
+def _generation_event(db, job, action, **extra):
+    details = {key: job[key] for key in ("job", "mode", "started")}
+    if action != "requirement_generate_start":
+        details["seconds"] = round(max(0, time.time() - job["started"]), 1)
+    if db.info.get("docgen_retry"):
+        details["retry"] = db.info["docgen_retry"]
+    db.add(OperationLog(**job["actor"], action=action, entity_type="order", entity_id=job["order_id"],
+                        detail=json.dumps({**details, **extra}, ensure_ascii=False)))
+
+
+def _record_failure(db, job, error):
+    db.rollback()
+    # 失败日志单独提交，不能把生成中未完成的业务修改一起提交。
+    db.query(Order.id).filter_by(id=job["order_id"]).with_for_update().first()
+    current = _generation_status(db, job["order_id"])
+    if current and current["job"] == job["job"] and current["state"] == "running":
+        _generation_event(db, job, "requirement_generate_failed", error=error)
+        db.commit()
+
+
+def _run_generation(db, job):
+    try:
+        return _build_requirement(db, job)
+    except HTTPException as exc:
+        error = exc.detail if exc.status_code in (409, 429, 502) else "无法继续生成，请核对订单及账号权限"
+        _record_failure(db, job, error)
+        raise
+    except Exception:
+        logging.getLogger(__name__).error("需求书生成异常 job=%s", job["job"])
+        _record_failure(db, job, "生成异常，请稍后重试")
+        raise
+
+
+def _background_generation(job):
+    try:
+        with SessionLocal() as db, request_budget():
+            try:
+                _run_generation(db, job)
+            except HTTPException:
+                pass  # 已记录失败原因，详情页查询任务结果。
+    finally:
+        _generation_slots.release()
+
+
 @router.post("/{order_id}/requirement/generate")
 def generate_requirement(
     order_id: str,
     body: GenerateIn,
     request: Request,
+    background: bool = False,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    from ..services.ai_quota import ensure_ai_quota
-
-    order = get_order_or_404(db, order_id)
+    db.commit()  # 结束认证查询的快照，获取行锁后读取最新任务。
+    order = get_order_or_404(db, order_id, for_update=True)
     ensure_access(order, user)
-    before = _generation_inputs(order)
+    current = _generation_status(db, order.id)
+    if current and current["state"] == "running":
+        if background and body.mode != "template":
+            return current
+        raise HTTPException(status_code=409, detail="该订单已有需求书正在生成，请稍后查看")
     action = "template" if body.mode == "template" else _requirement_action(order)
     rate_limit(request, "ai_docgen" if action == "generate" else "doc_import",
                f"{user.id}:{client_ip(request)}", limit=5, window_seconds=60)
+    job = {"job": uuid4().hex, "started": time.time(), "order_id": order.id, "mode": body.mode,
+           "before": _generation_inputs(order),
+           "actor": {"user_id": user.id, "username": user.username, "role": user.role, "ip": client_ip(request)}}
+    dispatch = background and action in ("generate", "parse")
+    if dispatch and not _generation_slots.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="后台生成任务较多，请稍后再试")
+    try:
+        _generation_event(db, job, "requirement_generate_start")
+        db.commit()
+        if dispatch:
+            _generation_pool.submit(_background_generation, job)
+            return {"state": "running", "job": job["job"], "elapsed": 0}
+    except Exception:
+        if dispatch:
+            _generation_slots.release()
+            _record_failure(db, job, "任务提交失败，请稍后重试")
+        raise
+    return _run_generation(db, job)
+
+
+def _build_requirement(db, job):
+    from ..services.ai_quota import ensure_ai_quota
+
+    order_id, before = job["order_id"], job["before"]
+    body = GenerateIn(mode=job["mode"])
+    user = db.get(User, job["actor"]["user_id"])
+    if not user or not user.is_active:
+        raise HTTPException(status_code=403, detail="账号不可用")
+    order = get_order_or_404(db, order_id)
+    ensure_access(order, user)
+    if _generation_inputs(order) != before:
+        raise HTTPException(status_code=409, detail="订单已变化，请刷新后重试")
+    action = "template" if body.mode == "template" else _requirement_action(order)
     note = parser = None
     source = "manual"
     technology = source_technology(order.source_requirement) if action != "template" else None
@@ -1721,6 +1843,16 @@ def generate_requirement(
     order = order_query(db).filter(Order.id == order_id).populate_existing().with_for_update().first()
     if not order or _generation_inputs(order) != before:
         raise HTTPException(status_code=409, detail="生成期间订单或需求书已变化，请刷新后重试")
+    current = (db.query(OperationLog).filter_by(entity_type="order", entity_id=order_id)
+               .filter(OperationLog.action.in_(_GENERATION_EVENTS))
+               .order_by(OperationLog.id.desc()).with_for_update().first())
+    if (not current or current.action != "requirement_generate_start"
+            or json.loads(current.detail)["job"] != job["job"]
+            or time.time() - job["started"] >= AI_BUDGET_SECONDS + 120):
+        raise HTTPException(status_code=409, detail="任务已过期，请刷新后查看")
+    user = db.query(User).filter_by(id=user.id).populate_existing().with_for_update().first()
+    if not user or not user.is_active:
+        raise HTTPException(status_code=403, detail="账号不可用")
     ensure_access(order, user)
     warning = None
     if source != "template" and technology and technology.label:
@@ -1732,12 +1864,8 @@ def generate_requirement(
     order.requirement = json.dumps(document, ensure_ascii=False)
     order.requirement_source = source
     order.requirement_updated_at = datetime.now()
-    log_op(
-        db, "requirement_generate", request=request, user=user,
-        entity_type="order", entity_id=order.id,
-        detail={"source": source, "mode": body.mode,
-                **({"parser": parser} if parser else {}), **({"note": note} if note else {})},
-    )
+    _generation_event(db, job, "requirement_generate", source=source, warning=bool(warning),
+                      **({"parser": parser} if parser else {}), **({"note": note} if note else {}))
     from ..services.notify_svc import notify_requirement_updated
     notify_requirement_updated(db, order, user.id, "生成" if source != "manual" else "更新")
     db.commit()

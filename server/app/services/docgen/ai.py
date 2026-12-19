@@ -223,6 +223,8 @@ def _complete(db, payload, *, scene, user_id=None, order_id=None, validate=None,
                 else:
                     messages = [{**system, "content": system["content"] + " 正确转义字符串内的双引号和换行符。"}, user]
                 check_budget()
+                if db is not None:
+                    db.info["docgen_retry"] = "length" if isinstance(exc, TruncatedGeneration) else "format"
                 msg = _request(db, cfg, {**payload, "messages": messages}, scene="docgen_retry",
                                user_id=user_id, order_id=order_id)
                 if isinstance(repair, InvalidChapters):

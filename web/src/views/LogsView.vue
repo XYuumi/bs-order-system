@@ -91,6 +91,7 @@ import AppPageHeader from '../components/ui/AppPageHeader.vue'
 import FilterBar from '../components/ui/FilterBar.vue'
 import DataTableToolbar from '../components/ui/DataTableToolbar.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
+import { generationSummary } from '../constants/orderMeta'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
@@ -114,6 +115,7 @@ const ACTION_TEXT = {
   order_create: '创建订单', order_update: '修改订单信息', order_status: '变更订单状态',
   order_deploy_status: '变更部署状态',
   file_upload: '上传文件', file_delete: '删除文件', file_download: '下载文件',
+  requirement_generate_start: '开始生成需求书', requirement_generate_failed: '需求书生成失败',
   requirement_generate: '生成需求书', requirement_update: '编辑需求书', requirement_download: '下载需求书',
   requirement_ai_revise: 'AI 修改需求书',
   user_create: '创建用户', user_update: '修改用户', api_key_reset: '重置 API Key', api_key_reset_self: '重置 API Key',
@@ -162,10 +164,7 @@ function detailText(row) {
     return `${STATUS_TEXT[d.before] || d.before || '-'} → ${STATUS_TEXT[d.after] || d.after || '-'}`
   }
   if (row.action === 'order_deploy_status') return `${d.before || '-'} → ${d.after || '-'}`
-  if (row.action === 'requirement_generate') {
-    const src = { ai: 'AI 生成', template: '模板生成' }[d.source] || d.source || '-'
-    return `来源：${src}${d.note ? '；' + d.note : ''}`
-  }
+  if (row.action.startsWith('requirement_generate')) return generationSummary(row.action, d)
   if (row.action === 'requirement_ai_revise') {
     return `修改建议：${d.instruction || '-'}`
   }
