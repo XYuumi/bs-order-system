@@ -365,3 +365,66 @@ def test_repaired_tech_still_checked_against_order(monkeypatch):
     monkeypatch.setattr(ai, "_request", lambda *args, **kw: {"content": json.dumps(next(replies))})
     with pytest.raises(ai.AIGenerationError, match="冲突"):
         ai.generate_by_ai(None, "选型冲突", "FastAPI")
+
+
+@pytest.mark.parametrize("finish", ["length", "max_tokens", "model_context_window_exceeded", "stop"])
+def test_length_recovers_only_complete_chapters(admin_client, order_factory, monkeypatch, db, finish):
+    save(admin_client, [FIRST])
+    oid = order_factory("设备预约与借用", requirement_notes="审批时复查预约冲突")["id"]
+    draft = build_template_doc("设备预约与借用")
+    draft["chapters"]["goal"]["paragraphs"] = ['保留目标，包含括号 } 和 "database"']
+    draft["chapters"]["tech"]["stack_table"] = [["后端", "FastAPI", ""]]
+    database = draft["chapters"].pop("database")
+    # 使用序列化后的完整前八章，再模拟字段说明在字符串中间断开。
+    prefix = json.dumps({"chapters": draft["chapters"]}, ensure_ascii=False)[:-2]
+    partial = prefix + ', "database":{"intro":"不要保留半章","tables":[{"name":"记录","columns":[["id","INT","未完成'
+    calls = []
+
+    def handle(req):
+        body = json.loads(req.content)
+        calls.append(body["messages"][-1]["content"])
+        assert body["max_tokens"] == FIRST["max_tokens"]
+        if len(calls) == 1:
+            msg = partial
+            if finish == "stop":
+                msg = prefix + ', "database":{"intro":"不完整"'
+        else:
+            msg = json.dumps({"chapters": {"database": database, "goal": {"paragraphs": ["不得覆盖"]}}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": msg},
+                                                     "finish_reason": finish if len(calls) == 1 else "stop"}]})
+
+    transport(monkeypatch, handle)
+    res = admin_client.post(f"/api/orders/{oid}/requirement/generate", json={"mode": "ai"})
+    assert res.status_code == 200, res.text
+    assert len(calls) == 2 and "本轮只补全以下章节：database。" in calls[1]
+    assert "审批时复查预约冲突" in calls[1] and "不要保留半章" not in calls[1]
+    chapters = res.json()["document"]["chapters"]
+    assert chapters["goal"]["paragraphs"] == draft["chapters"]["goal"]["paragraphs"]
+    assert chapters["database"]["tables"] == database["tables"]
+    assert db.query(AiUsage).filter_by(order_id=oid).count() == 2
+
+
+def test_length_with_no_usable_content_retries_only_once(monkeypatch, admin_client, order_factory):
+    save(admin_client, [FIRST])
+    oid = order_factory("保护原稿")["id"]
+    path = f"/api/orders/{oid}/requirement"
+    assert admin_client.post(path + "/generate", json={"mode": "template"}).status_code == 200
+    before = admin_client.get(path).json()
+    calls = []
+
+    def handle(req):
+        calls.append(json.loads(req.content)["messages"][-1]["content"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": None}, "finish_reason": "length"}]})
+
+    transport(monkeypatch, handle)
+    result = admin_client.post(path + "/generate", json={"mode": "ai"})
+    assert result.status_code == 502 and "长度限制" in result.text
+    assert len(calls) == 2 and "、".join(ai.CHAPTER_ORDER) in calls[1]
+    assert admin_client.get(path).json() == before
+
+
+def test_truncated_prefix_requires_both_closing_delimiter_and_valid_structure():
+    partial = '{"chapters":{"roles":[],"scope":{"items":["保留"]},"goal":{"paragraphs":["半句'
+    repair = ai._truncated_chapters(partial)
+    assert repair.kept == {"scope": {"items": ["保留"]}}
+    assert set(repair.invalid) == set(ai.CHAPTER_ORDER) - {"scope"}

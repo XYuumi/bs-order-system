@@ -62,3 +62,20 @@ export function deadlineState(deadline) {
   return { key: 'normal', label: `${days} 天后到期`, days }
 }
 
+
+// 订单时间线和操作日志使用同一个生成记录摘要。
+export function generationSummary(action, detail = {}) {
+  const pieces = []
+  if (action === 'requirement_generate_start') {
+    pieces.push(({ ai: 'AI 起草', template: '纯模板', auto: '自动生成' })[detail.mode] || '开始生成')
+  } else if (action === 'requirement_generate_failed') {
+    pieces.push(detail.error || '生成失败')
+  } else {
+    pieces.push(({ ai: 'AI 生成', template: '模板生成', manual: '原文导入' })[detail.source] || '生成完成')
+    if (detail.note) pieces.push(detail.note)
+  }
+  if (detail.retry) pieces.push(detail.retry === 'length' ? '截断后重试 1 次' : '格式修复 1 次')
+  if (detail.seconds != null) pieces.push('耗时 ' + detail.seconds + ' 秒')
+  if (detail.job) pieces.push('任务 ' + detail.job.slice(0, 8))
+  return pieces.join(' · ')
+}

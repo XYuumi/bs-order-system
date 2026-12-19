@@ -1,5 +1,7 @@
 """v1.25.4 生成与导入回归。AI 响应由内存桩提供。"""
 import json
+import time
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -144,3 +146,84 @@ def test_explicit_stack_or_database_conflict_is_rejected(stack, backend, databas
 def test_postgresql_aliases_agree():
     data = docgen.build_template_doc("预约管理", "FastAPI + PostgreSQL 16")
     assert ai._validated_generation(data, "预约管理", "FastAPI + Postgres")["chapters"]["tech"]
+
+
+def _wait_result(client, url):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        result = client.get(url + "/generation").json()
+        if result["state"] != "running":
+            return result
+        time.sleep(.05)
+    pytest.fail("后台任务未结束")
+
+
+def test_background_job_dedup_and_logs(monkeypatch, admin_client, agent_client, order_factory):
+    oid = order_factory("测试异步任务", requirement_notes="不要写入日志的客户资料")["id"]
+    url = f"/api/orders/{oid}/requirement"
+    started, release = Event(), Event()
+    calls = []
+
+    def slow(db, *args, **kwargs):
+        calls.append(1)
+        started.set()
+        assert release.wait(8)
+        db.info["docgen_retry"] = "length"
+        return docgen.build_template_doc("测试异步任务")
+
+    monkeypatch.setattr(orders, "generate_by_ai", slow)
+    monkeypatch.setattr(orders, "ai_available", lambda db: True)
+
+    def trigger():
+        return admin_client.post(url + "/generate?background=true", json={"mode": "ai"}).json()
+
+    try:
+        job = trigger()
+        assert job["state"] == "running" and started.wait(4)
+        assert admin_client.get(f"/api/orders/{oid}").json()["order"]["generation"]["job"] == job["job"]
+        assert agent_client.get(url + "/generation").status_code == 403
+        assert trigger()["job"] == job["job"]
+        assert _generate(admin_client, oid, "ai").status_code == 409
+    finally:
+        release.set()
+    assert _wait_result(admin_client, url)["state"] == "succeeded"
+    assert len(calls) == 1 and admin_client.get(url).status_code == 200
+    events = admin_client.get("/api/logs", params={"entity_id": oid}).json()["items"]
+    events = [e for e in events if e["action"].startswith("requirement_generate")]
+    assert [e["action"] for e in events] == ["requirement_generate", "requirement_generate_start"]
+    assert all(e["detail"]["job"] == job["job"] and e["username"] == "admin" for e in events)
+    assert events[0]["detail"]["seconds"] >= 0 and events[0]["detail"]["retry"] == "length"
+    assert "不要写入日志" not in json.dumps(events, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("failure", ["length", "changed", "internal"])
+def test_background_failure_does_not_overwrite_or_leak(monkeypatch, admin_client, order_factory, failure):
+    oid = order_factory("任务失败保护")["id"]
+    url = f"/api/orders/{oid}/requirement"
+    assert _generate(admin_client, oid, "template").status_code == 200
+    original = admin_client.get(url).json()
+
+    def failed(db, *args, **kwargs):
+        if failure == "length":
+            raise ai.TruncatedGeneration("private-key")
+        if failure == "internal":
+            raise ValueError("private-key")
+        with SessionLocal() as other:
+            other.get(Order, oid).tech_stack = "人工更新"
+            other.commit()
+        return docgen.build_template_doc("不应保存")
+
+    monkeypatch.setattr(orders, "generate_by_ai", failed)
+    monkeypatch.setattr(orders, "ai_available", lambda db: True)
+    job = admin_client.post(url + "/generate?background=true", json={"mode": "ai"}).json()
+    state = _wait_result(admin_client, url)
+    assert state["state"] == "failed" and job["job"] == state["job"]
+    assert "private-key" not in state["error"]
+    if failure == "changed":
+        assert "变化" in state["error"]
+    assert admin_client.get(url).json() == original
+    item = admin_client.get(f"/api/orders/{oid}").json()["order"]
+    assert item["logs"][0]["action"] == "requirement_generate_failed"
+    assert "private-key" not in json.dumps(item["logs"])
+    if failure == "changed":
+        assert item["tech_stack"] == "人工更新"

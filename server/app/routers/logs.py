@@ -43,7 +43,7 @@ def list_logs(
 
     total = q.count()
     items = (
-        q.order_by(OperationLog.created_at.desc())
+        q.order_by(OperationLog.created_at.desc(), OperationLog.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()

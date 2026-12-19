@@ -268,6 +268,12 @@
             </el-tab-pane>
 
             <el-tab-pane name="doc" label="需求书">
+              <div v-if="activeJob" class="generation-status" role="status">
+                <Icon icon="ri:time-line" width="18" />
+                <span>后台生成中 · 已用 {{ activeJob.elapsed }} 秒。可以离开此页，返回后会自动更新。</span>
+              </div>
+              <el-alert v-else-if="order.generation?.state === 'failed'" type="warning"
+                        show-icon :title="'上次生成失败 · ' + order.generation.error" />
               <div v-if="!order.has_requirement" class="doc-empty">
                 <template v-if="auth.isStaffView || auth.isAgent">
                   <div class="empty-icon"><Icon icon="ri:file-text-line" /></div>
@@ -783,7 +789,7 @@ import { useAuthStore } from '../stores/auth'
 import QualityBadge from '../components/QualityBadge.vue'
 import ProjectTypeTag from '../components/ProjectTypeTag.vue'
 import StatusTag from '../components/StatusTag.vue'
-import { deadlineState, hasPaperWorkflow, projectTypeMeta } from '../constants/orderMeta'
+import { generationSummary, deadlineState, hasPaperWorkflow, projectTypeMeta } from '../constants/orderMeta'
 import UploadBtn from '../components/UploadBtn.vue'
 import DocPreview from '../components/DocPreview.vue'
 import PageSkeleton from '../components/ui/PageSkeleton.vue'
@@ -797,7 +803,42 @@ const order = ref(null)
 const loadError = ref('')
 const tab = ref('doc')
 const generatingMode = ref('') // 正在生成的模式：'' | 'auto' | 'template'，只让被点击的按钮转圈
-const generating = computed(() => generatingMode.value !== '')
+const activeJob = ref(null)
+const generating = computed(() => generatingMode.value !== '' || !!activeJob.value)
+let jobTimer
+function trackJob(job, seq) {
+  clearTimeout(jobTimer)
+  activeJob.value = job
+  const poll = async () => {
+    if (seq !== loadSeq || !activeJob.value) return
+    let status
+    try {
+      status = await http.get(`/orders/${orderId.value}/requirement/generation`, { quietPoll: true, timeout: 10000 })
+    } catch (err) {
+      if (seq !== loadSeq) return
+      if ([401, 403, 404].includes(err.response?.status)) {
+        activeJob.value = null
+        await loadPage()
+        return
+      }
+      jobTimer = setTimeout(poll, 5000)
+      return
+    }
+    if (seq !== loadSeq) return
+    if (status?.state === 'running') {
+      activeJob.value = status
+      jobTimer = setTimeout(poll, 2500)
+      return
+    }
+    activeJob.value = null
+    if (status?.state === 'succeeded') {
+      if (status.warning || status.note) ElMessage.warning(status.note || '请核对生成结果')
+      else ElMessage.success('需求书已生成，可在需求书页查看')
+    }
+    await reload(seq).catch(() => {})
+  }
+  jobTimer = setTimeout(poll, 1500)
+}
 const watermarkOn = ref(true) // 订单详情水印开关（管理员在通用设置里控制）
 const aiReady = ref(false)
 const saving = ref(false)
@@ -837,6 +878,7 @@ const ACTION_TEXT = {
   status_revert_reject: '驳回撤回申请', status_revert_cancel: '撤回申请',
   status_revert_auto_reject: '撤回申请自动失效',
   file_upload: '上传文件', file_delete: '删除文件', file_download: '下载文件',
+  requirement_generate_start: '开始生成需求书', requirement_generate_failed: '需求书生成失败',
   requirement_generate: '生成需求书', requirement_update: '编辑需求书', requirement_download: '下载需求书',
   requirement_ai_revise: 'AI 修改需求书',
   paper_doc_upload: '上传论文留档',
@@ -1064,9 +1106,7 @@ function detailText(lg) {
     return `${d.file}${d.size != null ? '（' + fmtSize(d.size) + '）' : ''}${Array.isArray(d.replaced) && d.replaced.length ? '；替换了旧文件：' + d.replaced.join('、') : ''}`
   }
   if (lg.action === 'order_create') return `题目：${d.title || ''}`
-  if (lg.action === 'requirement_generate') {
-    return `来源：${{ ai: 'AI 生成', template: '模板生成' }[d.source] || d.source || '-'}${d.note ? '；' + d.note : ''}`
-  }
+  if (lg.action.startsWith('requirement_generate')) return generationSummary(lg.action, d)
   if (lg.action === 'requirement_ai_revise') {
     return `修改建议：${d.instruction || '-'}`
   }
@@ -1084,6 +1124,7 @@ async function reload(seq = loadSeq) {
   const data = await http.get(`/orders/${id}`)
   if (stale()) return
   order.value = data.order
+  if (data.order.generation?.state === 'running') trackJob(data.order.generation, seq)
   if (order.value.has_requirement) {
     try {
       const rd = await http.get(`/orders/${id}/requirement`)
@@ -1117,8 +1158,15 @@ async function generate(mode) {
   try {
     // 显式起草，避免配置在点击后变化时旧版 auto 兼容分支自动切到模板。
     const requestMode = mode === 'auto' && !directApply.value && !systemImport.value ? 'ai' : mode
-    const data = await http.post(`/orders/${orderId.value}/requirement/generate`, { mode: requestMode }, { timeout: 0 })
+    const data = await http.post(`/orders/${orderId.value}/requirement/generate`, { mode: requestMode }, {
+      params: { background: mode !== 'template' }, timeout: 0,
+    })
     if (seq !== loadSeq) return
+    if (data.state === 'running') {
+      trackJob(data, seq)
+      await reload(seq)
+      return
+    }
     if (data.tech_stack_warning) ElMessage.warning({ message: data.note, duration: 9000, showClose: true })
     else if (data.source === 'ai') ElMessage.success('AI 生成完成，可在线编辑或直接下载')
     else if (data.parser === 'raw') {
@@ -1706,6 +1754,8 @@ async function loadMeta() {
 }
 
 async function loadPage() {
+  clearTimeout(jobTimer)
+  activeJob.value = null
   const my = ++loadSeq
   orderId.value = String(route.params.id || '')
   ++diffSeq
@@ -1763,7 +1813,7 @@ const orderId = ref('')
 
 watch(() => route.params.id, () => { loadPage() })
 onMounted(() => { loadPage() })
-onBeforeUnmount(() => { loadSeq++; diffSeq++ })
+onBeforeUnmount(() => { clearTimeout(jobTimer); loadSeq++; diffSeq++ })
 /** 编辑弹窗里的「上传文档替换」：只解析文档并回填原始需求全文，点保存后才生效 */
 function pickSourceFile() {
   if (saving.value || parsingSource.value || !auth.isStaffView) return
@@ -2020,6 +2070,12 @@ html.light .strip-sub.cd-soon { color: #b77900; }
 .di-new .di-tag { color: var(--success); }
 
 /* ===== 文档/文件/日志 ===== */
+.generation-status {
+  display: flex; align-items: center; gap: 8px; padding: 12px 14px; margin: 4px 0 12px;
+  border-radius: 10px; color: var(--el-color-primary); background: var(--el-color-primary-light-9);
+  font-size: 13px; line-height: 1.65;
+}
+.generation-status svg { flex-shrink: 0; }
 .doc-empty { text-align: center; padding: 44px 0 30px; }
 .empty-icon { color: var(--text-4); margin-bottom: 12px; font-size: 42px; }
 .empty-title { font-size: 16px; font-weight: 600; }
